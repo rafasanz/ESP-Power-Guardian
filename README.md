@@ -1,5 +1,9 @@
 # ESP Power Guardian
 
+Versión estable **1.3.12** para ESP32-S3. Incluye el controlador APC HID,
+diagnóstico USB y motivo de reinicio. En el BX700U-GR se verificó la transición
+`OL → OB DISCHRG → OL` en la web y NUT con informes Feature e Interrupt.
+
 Firmware libre para ESP32-S3 que supervisa un sistema de alimentación
 ininterrumpida (SAI) mediante USB Host y publica su estado en la red local.
 
@@ -11,6 +15,7 @@ los pines `5V` y `GND` cuando el puerto del SAI no entrega alimentación.
 ## Funciones actuales
 
 - USB Host en ESP32-S3 y controlador Qx/Cypress para `0665:5161`.
+- Controlador HID Power Device para APC BX700U-GR (`051d:0002`).
 - Sondeo de estado `Q1` con una única transacción pendiente y cebado Cypress
   compatible mediante `QGS`, `QS`, `F` e `I` cuando el puente devuelve un eco.
 - Caducidad de datos: un estado antiguo nunca se conserva como `OL` válido.
@@ -70,6 +75,36 @@ cada instalación. El servidor publica información del dispositivo, MAC,
 firmware y variables eléctricas. Mientras no haya un SAI
 conectado o los datos Qx estén obsoletos, `ups.status` se publica como `OFF` y
 las variables eléctricas antiguas dejan de anunciarse.
+
+### Entidades duplicadas tras actualizar
+
+La [integración NUT de Home Assistant](https://github.com/home-assistant/core/blob/dev/homeassistant/components/nut/__init__.py)
+combina fabricante, modelo y serie para identificar el SAI. Al pasar de
+`ESP Power Guardian / ESP32-S3 UPS Gateway` a `APC / Back-UPS XS 700U`,
+la serie sigue siendo la MAC del ESP, pero cambia el identificador de las
+[entidades](https://github.com/home-assistant/core/blob/dev/homeassistant/components/nut/entity.py).
+Pueden coexistir sensores activos y antiguos con el mismo nombre.
+
+Desde 1.3.7, NUT espera al primer modelo HID reconocido o a la primera
+lectura Qx válida. Guarda fabricante y modelo en NVS (`guardian/nut_id_v1`)
+y mantiene la MAC como serie. Sin USB sigue anunciando esa identidad y
+`OFF`, sin medidas antiguas. La web muestra el equipo detectado en vivo.
+La identidad queda vinculada al ESP incluso si sustituyes el SAI y no
+elimina duplicados existentes. Al migrar desde una versión que anunciaba
+un modelo genérico puede haber un cambio inicial de identificadores.
+
+1. Con el SAI conectado, comprueba en `/api/status` que `data_valid` sea
+   verdadero y que fabricante y modelo sean correctos.
+2. En **Ajustes → Dispositivos y servicios → Entidades**, filtra por NUT y por
+   el dispositivo afectado. Comprueba la MAC y que no haya dos entradas para
+   el mismo servidor. Compara los identificadores y los valores con la web.
+3. Conserva los sensores que se actualizan. Revisa paneles, scripts y
+   automatizaciones antes de cambiar referencias. Deshabilita primero los
+   antiguos; elimina solo los que Home Assistant confirme que la integración
+   ya no proporciona. No basta con que aparezcan como «No disponible».
+4. Los diagnósticos deshabilitados no son duplicados por defecto. Si faltan
+   autonomía o tensión de batería, busca sus entidades actuales y habilítalas
+   si NUT publica `battery.runtime` o `battery.voltage`, respectivamente.
 
 ### Detección rápida de cortes
 
@@ -157,20 +192,26 @@ abierto hasta que una lectura válida confirme que volvió la red.
 | Estado | Color inicial | Comportamiento inicial |
 | --- | --- | --- |
 | Iniciando | Azul puro | Fijo |
-| Alimentación de red | Verde | Fijo |
+| Alimentación de red | Verde puro | Fijo |
 | Funcionando con batería | Naranja | Fijo |
-| Batería baja | Rojo anaranjado | Parpadeo |
-| Alarma | Rojo | Parpadeo |
-| SAI desconectado | Gris | Fijo |
+| Batería baja | Rojo | Parpadeo |
+| Alarma | Rojo | Doble destello |
+| SAI desconectado | Rojo | Parpadeo |
+| Comunicación obsoleta | Morado | Parpadeo |
+| Recuperación USB | Azul | Parpadeo |
 
-Los colores, el brillo y el parpadeo se guardan automáticamente en NVS. Cada
-estado puede previsualizarse durante cinco segundos desde Ajustes.
+Los ajustes de color, brillo y parpadeo se guardan en NVS. Los estados
+configurables pueden previsualizarse durante cinco segundos desde Ajustes.
 
 ## API HTTP
 
 La interfaz **Información** documenta los endpoints disponibles:
 
 - `GET /api/status`
+- `GET /api/hid/report-descriptor` (descriptor HID binario en memoria, 404 si no está disponible)
+- `GET /api/hid/raw` (último ciclo completo en RAM, ms desde arranque,
+  F = Feature, I = Input, ID decimal, estado USB y hasta ocho bytes hex
+  por informe incluido el ID). No implica una nueva consulta USB.
 - `GET /api/outages`
 - `GET /api/communication-events`
 - `GET /api/network`
@@ -181,6 +222,24 @@ La interfaz **Información** documenta los endpoints disponibles:
 - `POST /api/led/test`
 - `POST /api/ota`
 
+Desde 1.3.5, `inputs` conserva los últimos 12 paquetes de interrupción
+con secuencia y tiempo desde arranque. `armed` indica una lectura pendiente.
+`input_count` y `feature_count` cuentan los paquetes recibidos por canal.
+`unchanged_ms` mide cuánto tiempo llevan iguales los informes consultados.
+Desde 1.3.6-dev, si el APC indica `CommunicationLost`, se invalidan las
+lecturas, se conserva el diagnóstico `internal_comm_lost: 1` y NUT anuncia
+`OFF` sin medidas eléctricas. No se registra un corte por este motivo.
+Tras 30 segundos sin cambios se intenta una reapertura USB por episodio,
+esperando hasta siete segundos a que terminen las transferencias. Se requiere
+un informe válido con el bit desactivado para volver a publicar medidas.
+Reabrir la interfaz no interrumpe la alimentación ni reinicia el SAI.
+Los eventos de interrupción no sustituyen por sí solos al estado periódico.
+
+Para registrar la API, HID y NUT en el ordenador durante una prueba:
+`python tools/watch_hid.py IP NOMBRE_NUT DIRECTORIO_EXISTENTE SEGUNDOS`.
+El archivo JSONL registra también los fallos de lectura. El muestreo HTTP
+puede repetir o saltar ciclos. Las tres consultas no son simultáneas.
+
 La API no incorpora autenticación y debe utilizarse únicamente dentro de una
 red local de confianza.
 
@@ -188,32 +247,162 @@ red local de confianza.
 último error, fallos consecutivos, recuperaciones del endpoint, reinicios
 automáticos y último resultado de transferencia USB.
 
+**Datos técnicos → Dispositivo** muestra el motivo del último reinicio.
+La API de estado devuelve `reset_reason` y `reset_reason_code` de ESP-IDF.
+La causa corresponde al arranque actual. `SW` incluye reinicios por OTA
+y reinicios solicitados por el firmware. `POWERON` indica un encendido,
+sin identificar por sí solo el origen de la interrupción. `BROWNOUT`
+indica que el ESP detectó una caída de tensión.
+
+Desde 1.3.8-dev, tras un reinicio de software se espera 1,5 s antes de
+iniciar el host USB. Sin dispositivo abierto se consulta cada dos segundos
+la lista de direcciones ya enumeradas, incluso si se perdió el aviso de
+conexión. Esto no reinicia ni alimenta el SAI. La desconexión tiene prioridad
+sobre las nuevas consultas y el cierre espera a las transferencias pendientes.
+Desde 1.3.9-dev, tras un `TASK_WDT` o `INT_WDT`, `usb_phase_before_wdt`
+muestra la última fase del cliente USB conservada en memoria RTC, no la
+identidad de la tarea que causó el fallo. Las tareas USB comparten núcleo
+con la interrupción del host y el servicio del bus tiene prioridad sobre
+el cliente. Tras una desconexión se procesan eventos durante al menos
+150 ms antes de liberar la interfaz, sin enviar nuevas transferencias.
+Las copias de diagnóstico usan un mutex de tareas, no secciones críticas.
+Ambos watchdogs conservan sus umbrales.
+
+En 1.3.12, tras 15 s sin dispositivo enumerado, el cliente se retira
+y el daemon libera los dispositivos y reinstala USB Host una vez por
+episodio. No corta la alimentación física del APC. Si hay CommunicationLost
+con el dispositivo abierto, mantiene la recuperación del endpoint y reduce
+el sondeo HID a un ciclo cada 3 s. NUT libera el búfer antes de eliminar la tarea.
+LED predeterminado: desconectado rojo intermitente, comunicación obsoleta
+morado intermitente, recuperación azul intermitente, alarma doble destello.
+
+`GET /api/status` añade heap libre y mínimo, tareas, mínimos de pila en bytes,
+edad de actividad de cliente y daemon USB (ms), reinstalaciones correctas
+(`host_cycles`) y error (`host_error`). `GET /api/boots` lista en NVS los
+12 últimos arranques desde esta versión, empezando por el más reciente.
+Fase y evento del bus son índices de Phase y BusEvent en usb_monitor.cpp
+(255: no disponible), no un volcado de la excepción.
+
+Desde 1.3.11-dev la aplicación usa UART0 a 115200 para la consola, sin
+consola secundaria y con USB Serial/JTAG desactivado al arrancar. El PHY
+interno queda para USB Host. `usb_console_isolated: true` en `/api/status`
+confirma la configuración de compilación, no el estado eléctrico del bus.
+No se modifican eFuses ni los tiempos de los watchdogs. Para volver a grabar
+por USB, entra manualmente en modo descarga (BOOT y RESET) si el PC no
+detecta el puerto. Esta prueba aísla una posible interferencia; no demuestra
+que la consola causara los reinicios.
+
+Desde 1.3.10-dev, `/api/status` informa de `idf_version`. Tras un watchdog
+también devuelve `usb_event_before_wdt`: último cambio de estado del bus
+registrado por el cliente, independiente de la fase de ejecución. Estos
+datos no sustituyen una traza de pila. ESP-IDF 5.5.5 incluye la
+[corrección de Espressif para el cierre con eventos pendientes](https://github.com/espressif/esp-idf/commit/63f020f8e233d28b01d1f2018d4b976069839115).
+
 `GET /api/status` y `GET /api/network` incluyen el nombre del dispositivo y el
 nombre del SAI anunciado por NUT. Para cambiarlos, envía `device_name` y
 `nut_name` junto con el resto de campos de `POST /api/wifi`; ambos se conservan
 en NVS y se aplican después del reinicio.
 
+El servidor usa la MAC del ESP como número de serie en NUT.
+El APC comunica por USB el nombre Back-UPS XS 700U
+(referencia probada BX700U-GR). El nombre Salicru SPS ONE corresponde al
+perfil Qx instalado, no permite identificar otros SAI con el mismo puente.
+La variable `ups.alarm` contiene texto en español. Una automatización debe
+comparar el contenido, ya que el estado normal también incluye texto
+(`Sin alarmas`). La pérdida de datos se indica como `Sin datos del SAI`.
+
 ## Compatibilidad de SAI
 
-La revisión actual prioriza la estabilidad del Salicru SPS ONE con
-`0665:5161`, cuyo transporte es Qx/Megatec sobre un puente USB Cypress. La capa
-de estado, NUT, API, LED y web está desacoplada del transporte para poder añadir
-un controlador USB HID Power Device genérico en una revisión posterior sin
-alterar las integraciones existentes. Un dispositivo HID desconocido se marca
-como no compatible; nunca se presenta falsamente como conectado o `OL`.
+El Salicru SPS ONE (`0665:5161`) utiliza Qx/Megatec sobre un puente Cypress.
+Para el APC BX700U-GR (`051d:0002`), el ESP lee el descriptor HID y consulta
+informes de entrada y de características mediante GET_REPORT. No envía
+órdenes de apagado ni modifica la configuración del SAI.
+
+El lector de `main/hid_power.h` interpreta los usos de Power Device y
+Battery System. Para incorporar otro SAI HID, verifica su identificador,
+interfaz y descriptor antes de habilitarlo en `open_device`. Comprueba en
+particular la fuente de alimentación, unidades y escalas. Los dispositivos
+desconocidos permanecen sin soporte.
+
+En `/api/status`, comprueba primero `data_valid`. Para HID, `measurements`
+indica qué campos se han leído en el ciclo actual (máscara de bits: entrada 1,
+salida 2, tensión de batería 4, frecuencia 8, carga 16, porcentaje de batería
+32 y autonomía 64). Ignora los valores sin su bit activo. NUT omite esos campos.
+
+`capabilities` utiliza la misma máscara para las medidas declaradas y
+`estimated` para las calculadas por el ESP. En Qx son estimaciones el porcentaje
+de batería y la autonomía. En el APC ambos proceden del SAI.
+
+El descriptor del BX700U-GR probado (1029 bytes, 60 IDs de informe) no declara
+frecuencia ni tensión de salida estándar. El informe 22 incluye presencia
+de batería, sustitución y sobrecarga. El bit CommunicationLost puede aparecer
+incluso cuando llegan paquetes nuevos que repiten valores antiguos.
+La caducidad USB se comprueba por separado. Los informes 48, 50, 51, 82 y 23
+aportan entrada nominal, límites de transferencia, potencia activa nominal
+y umbral de autonomía. La potencia nominal no es el consumo instantáneo.
+
+Prueba local del lector con el descriptor real, informes simulados y la
+secuencia de red, batería y recuperación observada en los informes 19, 6 y 22:
+
+```shell
+g++ -std=c++17 -Imain tests/apc.cpp -o test-apc
+./test-apc
+```
+
+### APC BX700U-GR: reinicio de la electrónica (Brain Dead Reset)
+
+Si el APC deja de detectarse por USB o los valores permanecen congelados
+incluso al cambiar de alimentación, comprueba el cable y revisa
+`internal_comm_lost` en `/api/status`. Un valor de 1 es una pista, no una
+prueba por sí solo. En el equipo probado, reiniciar el ESP no bastó.
+
+**El procedimiento interrumpe el suministro a las cargas.** Apaga de forma
+segura los equipos conectados. No abras la carcasa ni manipules bornes
+internos. Si no identificas el desconectador de batería accesible al usuario,
+detente y consulta al servicio técnico. No es un remedio para el aviso de
+sustitución de batería.
+
+Procedimiento para Back-UPS según [Schneider Electric, FA158947](https://www.se.com/us/en/faqs/FA158947/):
+
+1. Desconecta todos los equipos de las salidas del SAI y retira el cable USB.
+2. Desenchufa el SAI de la toma de red.
+3. Desconecta la batería mediante el desconectador previsto por el fabricante.
+4. Con red y batería desconectadas, mantén pulsado el botón de encendido
+   del **SAI** durante **5 segundos** y suéltalo.
+5. Vuelve a conectar la batería.
+6. Enchufa el SAI a una toma de red en buen estado y enciéndelo.
+7. Reconecta el USB al ESP32. Comprueba `hid: true`, `data_valid: true`,
+   `internal_comm_lost: 0` y la actualización de las medidas. Verifica
+   que NUT indique `OL` con red y que no haya alarmas antes de reponer las cargas.
 
 ## Compilación
 
-El proyecto utiliza PlatformIO con ESP-IDF 5.3.1:
+Actualiza `version.txt` en la raíz. En un entorno nativo de ESP-IDF 5.5.5
+con las herramientas de Espressif activadas, usa:
 
 ```shell
-pio run
+idf.py -D IDF_TARGET=esp32s3 build
 ```
+
+La imagen OTA es `build/esp_power_guardian.bin`. No uses el bootloader
+ni el archivo de particiones para OTA. Copia la imagen fuera del directorio
+de compilación antes de limpiar y verifica su versión.
+
+En Windows, `platformio.ini` fija Espressif32 6.13.0, ESP-IDF 5.5.5 y las
+herramientas 14.2.0+20260121. En esta combinación `pio run` puede fallar
+con `No closing quotation` al interpretar los parámetros de CMake. Si ya
+generó `build.ninja`, ejecuta `ninja -C C:/espguardian/esp32-s3-super-mini app`
+con el entorno de ESP-IDF y el módulo Python esptool disponible. La imagen
+queda en `C:/espguardian/esp32-s3-super-mini/esp_power_guardian.bin`.
+
+Desde 1.3.6-dev, el firmware que recibe
+una OTA espera hasta ocho segundos para cerrar el USB antes de seleccionar
+la partición nueva. Si no puede cerrarlo, cancela la activación.
 
 Para grabar una placa en modo BOOT:
 
 ```shell
-pio run -t upload --upload-port COM3
+idf.py -p COM3 flash
 ```
 
 Adapta el puerto al asignado por el sistema. Las compilaciones posteriores
@@ -222,7 +411,8 @@ pueden instalarse desde **Ajustes → Actualización OTA**.
 ## Estructura
 
 - `main/`: firmware, USB/Qx, servidor NUT, Wi-Fi, almacenamiento, LED y web.
-- `platformio.ini`: entorno de compilación y versión.
+- `platformio.ini`: entorno de compilación.
+- `version.txt`: versión compartida por ESP-IDF, la web y NUT.
 - `partitions.csv`: particiones factory, OTA y almacenamiento.
 - `sdkconfig.defaults`: configuración base de ESP-IDF.
 

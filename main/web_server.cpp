@@ -5,6 +5,7 @@
 #include <string>
 
 #include "esp_http_server.h"
+#include "nvs.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -19,6 +20,7 @@
 #include "usb_monitor.h"
 #include "wifi_manager.h"
 #include "web_ui.h"
+#include "ups_profile.h"
 
 static const char *TAG = "web";
 
@@ -102,7 +104,51 @@ static esp_err_t index_handler(httpd_req_t *request) {
     return httpd_resp_send(request, WEB_PAGE, HTTPD_RESP_USE_STRLEN);
 }
 
+static const char *reset_label(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_UNKNOWN: return "Desconocido (UNKNOWN)";
+        case ESP_RST_POWERON: return "Encendido por alimentación (POWERON)";
+        case ESP_RST_EXT: return "Señal externa (EXT)";
+        case ESP_RST_SW: return "Reinicio por software (SW)";
+        case ESP_RST_PANIC: return "Excepción del firmware (PANIC)";
+        case ESP_RST_INT_WDT: return "Watchdog de interrupciones (INT_WDT)";
+        case ESP_RST_TASK_WDT: return "Watchdog de tareas (TASK_WDT)";
+        case ESP_RST_WDT: return "Watchdog del sistema (WDT)";
+        case ESP_RST_DEEPSLEEP: return "Salida de sueño profundo (DEEPSLEEP)";
+        case ESP_RST_BROWNOUT: return "Reinicio por SDIO (BROWNOUT)";
+        case ESP_RST_SDIO: return "Caída de tensión (SDIO)";
+        case ESP_RST_USB: return "Reinicio por USB (USB)";
+        case ESP_RST_JTAG: return "Reinicio por JTAG (JTAG)";
+        case ESP_RST_EFUSE: return "Error de eFuse (EFUSE)";
+        case ESP_RST_PWR_GLITCH: return "Perturbación de alimentación (PWR_GLITCH)";
+        case ESP_RST_CPU_LOCKUP: return "Bloqueo de CPU (CPU_LOCKUP)";
+        default: return "Desconocido";
+    }
+}
+
+static esp_err_t boot_handler(httpd_req_t *request) {
+    nvs_handle_t h;
+    uint32_t log[12][4]{};
+    size_t size=sizeof(log);
+    if (nvs_open("guardian",NVS_READONLY,&h)!=ESP_OK) return httpd_resp_send_500(request);
+    auto result=nvs_get_blob(h,"boots12",log,&size);
+    nvs_close(h);
+    if (result!=ESP_OK || size!=sizeof(log)) return httpd_resp_send_500(request);
+    std::string body="[";
+    for (auto &row:log) {
+        if (!row[0]) break;
+        if (body.size()>1) body+=",";
+        body+="{\"boot\":"+std::to_string(row[0])+",\"reason\":\""+
+              reset_label(static_cast<esp_reset_reason_t>(row[1]))+"\",\"phase\":"+
+              std::to_string(row[2])+",\"bus\":"+std::to_string(row[3])+"}";
+    }
+    body+="]";
+    httpd_resp_set_type(request,"application/json");
+    return httpd_resp_sendstr(request,body.c_str());
+}
+
 static esp_err_t status_handler(httpd_req_t *request) {
+    const auto reset = esp_reset_reason();
     GuardianSnapshot s = guardian_state_get();
     wifi_ap_record_t access_point = {};
     int rssi = esp_wifi_sta_get_ap_info(&access_point) == ESP_OK ? access_point.rssi : 0;
@@ -122,9 +168,32 @@ static esp_err_t status_handler(httpd_req_t *request) {
     usb_monitor_copy_reply(qx_reply, sizeof(qx_reply));
     const std::string escaped_status = json_escape(qx_status);
     const std::string escaped_reply = json_escape(qx_reply);
-    char json[1536];
+    std::string extra=std::string(",\"idf_version\":\"")+esp_get_idf_version()+"\"";
+#if CONFIG_ESP_CONSOLE_UART_DEFAULT && CONFIG_ESP_CONSOLE_SECONDARY_NONE && !CONFIG_USJ_ENABLE_USB_SERIAL_JTAG
+    extra += ",\"usb_console_isolated\":true";
+#else
+    extra += ",\"usb_console_isolated\":false";
+#endif
+    if (reset==ESP_RST_TASK_WDT || reset==ESP_RST_INT_WDT)
+        extra+=std::string(",\"usb_phase_before_wdt\":\"")+usb_previous_wdt_phase()+
+               "\",\"usb_event_before_wdt\":\""+usb_previous_bus_event()+"\"";
+    for (int k=HidPower::Charging;k<HidPower::Count;k++) {
+        if (!ups::has(s,k) && !(k==HidPower::Lost && ups::communication_lost(s))) continue;
+        extra += std::string(",\"")+HidPower::names[k-HidPower::Charging]+"\":"+std::to_string(ups::value(s,k));
+    }
+    char stats[224];
+    usb_diagnostics(stats,sizeof(stats));
+    extra+=stats;
+    extra+=",\"heap_free\":"+std::to_string(esp_get_free_heap_size())+
+           ",\"heap_min\":"+std::to_string(esp_get_minimum_free_heap_size())+
+           ",\"tasks\":"+std::to_string(uxTaskGetNumberOfTasks())+
+           ",\"web_stack\":"+std::to_string(uxTaskGetStackHighWaterMark(nullptr));
+    char json[3328];
     snprintf(json, sizeof(json),
-             "{\"firmware\":\"%s\",\"device_name\":\"%s\",\"nut_name\":\"%s\",\"condition\":\"%s\",\"wifi\":\"%s\",\"ip\":\"%s\","
+             "{\"reset_reason\":\"%s\",\"reset_reason_code\":%d,"
+             "\"manufacturer\":\"%s\",\"model\":\"%s\",\"alarm\":\"%s\",\"capabilities\":%u,\"estimated\":%u,"
+             "\"measurements\":%u,\"hid\":%s%s,"
+             "\"firmware\":\"%s\",\"device_name\":\"%s\",\"nut_name\":\"%s\",\"condition\":\"%s\",\"wifi\":\"%s\",\"ip\":\"%s\","
              "\"mac\":\"%s\",\"recovery_ap\":%s,\"rssi\":%d,\"uptime_s\":%lld,\"nut_port\":3493,\"ups_status\":\"%s\","
              "\"usb_vid\":\"%04x\",\"usb_pid\":\"%04x\",\"qx_status\":\"%s\",\"qx_reply\":\"%s\","
              "\"data_valid\":%s,\"last_data_age_s\":%lld,\"monitoring_s\":%lld,"
@@ -132,6 +201,10 @@ static esp_err_t status_handler(httpd_req_t *request) {
              "\"automatic_restarts\":%lu,\"last_usb_status\":%d,\"input_voltage\":%.1f,"
              "\"output_voltage\":%.1f,\"frequency\":%.1f,\"battery_voltage\":%.1f,"
              "\"battery\":%d,\"runtime_s\":%d,\"load\":%d}",
+             reset_label(reset), static_cast<int>(reset),
+             ups::manufacturer(s),ups::model(s),ups::alarm(s).c_str(),unsigned(s.capabilities),
+             s.hid ? 0u : unsigned(s.capabilities & 96),
+             s.data_valid ? unsigned(s.measurements) : 0u, s.hid ? "true" : "false",extra.c_str(),
              EPG_VERSION, settings_device_name(), settings_nut_name(),
              guardian_condition_name(s.condition),
              wifi_manager_connected() ? "conectado" : "sin conexión", wifi_manager_ip(),
@@ -423,7 +496,8 @@ static esp_err_t ota_handler(httpd_req_t *request) {
     usb_monitor_set_maintenance(true);
     const esp_partition_t *partition = esp_ota_get_next_update_partition(nullptr);
     esp_ota_handle_t handle;
-    if (!partition || esp_ota_begin(partition, OTA_SIZE_UNKNOWN, &handle) != ESP_OK) {
+    if (!partition || !request->content_len || request->content_len>partition->size ||
+        esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) {
         usb_monitor_set_maintenance(false);
         return ESP_FAIL;
     }
@@ -439,7 +513,8 @@ static esp_err_t ota_handler(httpd_req_t *request) {
         }
         remaining -= received;
     }
-    if (esp_ota_end(handle) != ESP_OK || esp_ota_set_boot_partition(partition) != ESP_OK) {
+    if (esp_ota_end(handle) != ESP_OK || !usb_monitor_pause_for_ota() ||
+        esp_ota_set_boot_partition(partition) != ESP_OK) {
         usb_monitor_set_maintenance(false);
         return ESP_FAIL;
     }
@@ -458,9 +533,55 @@ static esp_err_t ota_handler(httpd_req_t *request) {
     return ESP_OK;
 }
 
+static esp_err_t raw_handler(httpd_req_t *request) {
+    RawCycle cycle{};
+    usb_copy_raw(cycle);
+    HidTrace trace{};
+    usb_copy_trace(trace);
+    std::string body="{\"ms\":"+std::to_string(cycle.ms)+",\"reports\":{";
+    for (unsigned i=0;i<cycle.count;i++) {
+        const auto &r=cycle.reports[i];
+        char entry[72];
+        int pos=snprintf(entry,sizeof(entry),"%s\"%c%u\":{\"status\":%u,\"hex\":\"",
+                         i ? "," : "",r.type==3?'F':'I',r.id,r.status);
+        for (int j=0;j<r.size;j++) pos+=snprintf(entry+pos,sizeof(entry)-pos,"%02X",r.bytes[j]);
+        body+=entry;
+        body+="\"}";
+    }
+    char header[320];
+    auto age=cycle.ms>trace.changed_ms ? cycle.ms-trace.changed_ms : 0;
+    snprintf(header,sizeof(header),
+             "},\"feature_count\":%u,\"feature_errors\":%u,\"unchanged_ms\":%lld,"
+             "\"endpoint\":%u,\"armed\":%s,\"input_count\":%u,\"input_errors\":%u,\"inputs\":[",
+             trace.features,trace.feature_errors,(long long)age,trace.endpoint,
+             trace.armed?"true":"false",trace.inputs,trace.errors);
+    body+=header;
+    unsigned first=trace.inputs>12 ? trace.inputs-12 : 0;
+    for (unsigned i=first;i<trace.inputs;i++) {
+        const auto &e=trace.events[i%12];
+        int pos=snprintf(header,sizeof(header),"%s{\"seq\":%u,\"ms\":%lld,\"hex\":\"",
+                         i==first?"":",",i+1,(long long)e.ms);
+        for (int j=0;j<e.size;j++) pos+=snprintf(header+pos,sizeof(header)-pos,"%02X",e.data[j]);
+        body+=header;
+        body+="\"}";
+    }
+    body+="]}";
+    httpd_resp_set_type(request,"application/json");
+    httpd_resp_set_hdr(request,"Cache-Control","no-store");
+    return httpd_resp_send(request,body.data(),body.size());
+}
+
+static esp_err_t descriptor_handler(httpd_req_t *request) {
+    std::string bytes(4096,0);
+    size_t n=usb_report_descriptor(reinterpret_cast<unsigned char *>(bytes.data()));
+    if (!n) return httpd_resp_send_404(request);
+    httpd_resp_set_type(request,"application/octet-stream");
+    return httpd_resp_send(request,bytes.data(),n);
+}
+
 void web_server_start() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.stack_size = 8192;
+    config.stack_size = 11264;
     config.max_uri_handlers = 16;
     config.lru_purge_enable = true;
     httpd_handle_t server = nullptr;
@@ -470,6 +591,9 @@ void web_server_start() {
         return;
     }
     const httpd_uri_t routes[] = {
+        {.uri="/api/boots", .method=HTTP_GET, .handler=boot_handler, .user_ctx=nullptr},
+        {.uri="/api/hid/raw", .method=HTTP_GET, .handler=raw_handler, .user_ctx=nullptr},
+        {.uri="/api/hid/report-descriptor", .method=HTTP_GET, .handler=descriptor_handler, .user_ctx=nullptr},
         {.uri="/", .method=HTTP_GET, .handler=index_handler, .user_ctx=nullptr},
         {.uri="/api/status", .method=HTTP_GET, .handler=status_handler, .user_ctx=nullptr},
         {.uri="/api/outages", .method=HTTP_GET, .handler=outage_history_handler, .user_ctx=nullptr},

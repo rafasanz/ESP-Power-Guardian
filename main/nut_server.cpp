@@ -12,6 +12,7 @@
 
 #include "guardian_state.h"
 #include "settings.h"
+#include "ups_profile.h"
 
 static const char *TAG = "nut_server";
 static constexpr uint32_t MAX_NUT_CLIENTS = 4;
@@ -37,17 +38,17 @@ static void release_client() {
 
 struct NutVariable {
     const char *name;
-    char value[48];
+    std::string value;
 };
 
 static void set_variable(NutVariable &variable, const char *name,
                          const char *value) {
     variable.name = name;
-    strlcpy(variable.value, value, sizeof(variable.value));
+    variable.value=value;
 }
 
 static size_t variables(NutVariable *vars, size_t capacity) {
-    if (capacity < 16) return 0;
+    if (capacity < 24) return 0;
     GuardianSnapshot s = guardian_state_get();
     char number[32];
     uint8_t mac[6] = {};
@@ -56,8 +57,11 @@ static size_t variables(NutVariable *vars, size_t capacity) {
     snprintf(mac_text, sizeof(mac_text), "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     size_t count = 0;
-    set_variable(vars[count++], "device.mfr", "ESP Power Guardian");
-    set_variable(vars[count++], "device.model", "ESP32-S3 UPS Gateway");
+    set_variable(vars[count++], "device.mfr", s.nut.manufacturer);
+    set_variable(vars[count++], "device.model", s.nut.model);
+    set_variable(vars[count++], "ups.mfr", s.nut.manufacturer);
+    set_variable(vars[count++], "ups.model", s.nut.model);
+    set_variable(vars[count++], "ups.alarm", ups::alarm(s).c_str());
     set_variable(vars[count++], "device.type", "ups");
     set_variable(vars[count++], "device.serial", mac_text);
     set_variable(vars[count++], "device.macaddr", mac_text);
@@ -66,20 +70,25 @@ static size_t variables(NutVariable *vars, size_t capacity) {
     set_variable(vars[count++], "ups.firmware", EPG_VERSION);
     set_variable(vars[count++], "ups.status", guardian_nut_status(s.condition));
     if (!s.data_valid) return count;
+    for (int k=HidPower::Nominal;k<HidPower::Count;k++) {
+        if (!ups::has(s,k)) continue;
+        snprintf(number,sizeof(number),"%d",ups::value(s,k));
+        set_variable(vars[count++],HidPower::nut_keys[k-HidPower::Nominal],number);
+    }
     snprintf(number, sizeof(number), "%.1f", s.input_voltage);
-    set_variable(vars[count++], "input.voltage", number);
+    if (!s.hid || (s.measurements & 1)) set_variable(vars[count++], "input.voltage", number);
     snprintf(number, sizeof(number), "%.1f", s.output_voltage);
-    set_variable(vars[count++], "output.voltage", number);
+    if (!s.hid || (s.measurements & 2)) set_variable(vars[count++], "output.voltage", number);
     snprintf(number, sizeof(number), "%.1f", s.battery_voltage);
-    set_variable(vars[count++], "battery.voltage", number);
+    if (!s.hid || (s.measurements & 4)) set_variable(vars[count++], "battery.voltage", number);
     snprintf(number, sizeof(number), "%d", s.battery_percent);
-    set_variable(vars[count++], "battery.charge", number);
+    if (!s.hid || (s.measurements & 32)) set_variable(vars[count++], "battery.charge", number);
     snprintf(number, sizeof(number), "%d", s.runtime_seconds);
-    set_variable(vars[count++], "battery.runtime", number);
+    if (!s.hid || (s.measurements & 64)) set_variable(vars[count++], "battery.runtime", number);
     snprintf(number, sizeof(number), "%d", s.load_percent);
-    set_variable(vars[count++], "ups.load", number);
+    if (!s.hid || (s.measurements & 16)) set_variable(vars[count++], "ups.load", number);
     snprintf(number, sizeof(number), "%.1f", s.frequency);
-    set_variable(vars[count++], "input.frequency", number);
+    if (!s.hid || (s.measurements & 8)) set_variable(vars[count++], "input.frequency", number);
     return count;
 }
 
@@ -95,9 +104,9 @@ static bool send_line(int socket, const std::string &line) {
 }
 
 static void send_variable(int socket, const NutVariable &variable) {
-    char line[160] = {};
+    char line[320] = {};
     snprintf(line, sizeof(line), "VAR %s %s \"%s\"", settings_nut_name(),
-             variable.name, variable.value);
+             variable.name, variable.value.c_str());
     send_line(socket, line);
 }
 
@@ -135,8 +144,8 @@ static void process(int socket, std::string line) {
     }
     if (line == std::string("LIST VAR ") + settings_nut_name()) {
         send_line(socket, std::string("BEGIN LIST VAR ") + settings_nut_name());
-        NutVariable vars[16] = {};
-        size_t count = variables(vars, 16);
+        NutVariable vars[24] = {};
+        size_t count = variables(vars, 24);
         for (size_t i = 0; i < count; ++i) send_variable(socket, vars[i]);
         send_line(socket, std::string("END LIST VAR ") + settings_nut_name());
         return;
@@ -144,8 +153,8 @@ static void process(int socket, std::string line) {
     const std::string prefix = std::string("GET VAR ") + settings_nut_name() + " ";
     if (line.rfind(prefix, 0) == 0) {
         std::string name = line.substr(prefix.size());
-        NutVariable vars[16] = {};
-        size_t count = variables(vars, 16);
+        NutVariable vars[24] = {};
+        size_t count = variables(vars, 24);
         for (size_t i = 0; i < count; ++i) {
             if (name == vars[i].name) {
                 send_variable(socket, vars[i]);
@@ -167,20 +176,26 @@ static void process(int socket, std::string line) {
     send_line(socket, "ERR UNKNOWN-COMMAND");
 }
 
-static void client_task(void *arg) {
-    int socket = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+static void serve_client(int socket) {
     char buffer[512];
     std::string pending;
     while (true) {
         int received = recv(socket, buffer, sizeof(buffer), 0);
         if (received <= 0) break;
         pending.append(buffer, received);
+        if (pending.size()>4096) break;
         size_t newline;
         while ((newline = pending.find('\n')) != std::string::npos) {
             process(socket, pending.substr(0, newline + 1));
             pending.erase(0, newline + 1);
         }
     }
+}
+
+static void client_task(void *arg) {
+    int socket = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+    // vTaskDelete does not unwind C++ locals. Release the receive buffer first.
+    serve_client(socket);
     shutdown(socket, SHUT_RDWR);
     close(socket);
     release_client();
@@ -188,6 +203,8 @@ static void client_task(void *arg) {
 }
 
 static void server_task(void *) {
+    // On first pairing, don't let HA discover a temporary gateway identity.
+    while (!guardian_state_get().nut.manufacturer[0]) vTaskDelay(pdMS_TO_TICKS(250));
     int server = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
     int reuse = 1;
     setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));

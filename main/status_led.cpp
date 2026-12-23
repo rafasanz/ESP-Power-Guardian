@@ -90,8 +90,8 @@ static uint32_t color_for(PowerCondition condition, const LedPalette &p) {
         case PowerCondition::OnBattery: return p.on_battery;
         case PowerCondition::LowBattery: return p.low_battery;
         case PowerCondition::Fault: return p.fault;
-        case PowerCondition::CommunicationLost: return p.disconnected;
-        case PowerCondition::Recovering: return p.starting;
+        case PowerCondition::CommunicationLost: return 0x9900ff;
+        case PowerCondition::Recovering: return 0x0000ff;
         case PowerCondition::Disconnected: return p.disconnected;
     }
     return 0;
@@ -104,8 +104,8 @@ static bool blink_for(PowerCondition condition, const LedPalette &p) {
         case PowerCondition::OnBattery: return p.blink_on_battery;
         case PowerCondition::LowBattery: return p.blink_low_battery;
         case PowerCondition::Fault: return p.blink_fault;
-        case PowerCondition::CommunicationLost: return p.blink_disconnected;
-        case PowerCondition::Recovering: return p.blink_starting;
+        case PowerCondition::CommunicationLost:
+        case PowerCondition::Recovering: return true;
         case PowerCondition::Disconnected: return p.blink_disconnected;
     }
     return false;
@@ -129,7 +129,10 @@ static void led_task(void *) {
                        testing ? preview_color : color_for(condition, p);
         const bool blinking = showing_boot ? false :
                               testing ? preview_blink : blink_for(condition, p);
-        if (blinking && ((now_ms / 500) % 2 != 0)) rgb = 0;
+        if (blinking && !testing && condition==PowerCondition::Fault) {
+            const auto phase=now_ms%1500;
+            if (phase>=450 || (phase>=150 && phase<300)) rgb=0;
+        } else if (blinking && ((now_ms / 500) % 2 != 0)) rgb = 0;
         uint64_t signature = (static_cast<uint64_t>(rgb) << 8) | p.brightness;
         if (signature != previous_signature) {
             uint8_t scale = p.brightness;
@@ -142,9 +145,8 @@ static void led_task(void *) {
                 .loop_count = 0,
                 .flags = {.eot_level = 0, .queue_nonblocking = 0},
             };
-            rmt_transmit(channel, encoder, grb, sizeof(grb), &cfg);
-            rmt_tx_wait_all_done(channel, pdMS_TO_TICKS(100));
-            previous_signature = signature;
+            if (rmt_transmit(channel, encoder, grb, sizeof(grb), &cfg)==ESP_OK &&
+                rmt_tx_wait_all_done(channel, -1)==ESP_OK) previous_signature = signature;
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }

@@ -56,18 +56,18 @@ static bool decode_legacy_form_value(char *value) {
 
 static LedPalette palette = {
     .starting = 0x0000ff,
-    .online = 0x00b85a,
-    .on_battery = 0xff9d00,
-    .low_battery = 0xff3000,
+    .online = 0x00ff00,
+    .on_battery = 0xff6000,
+    .low_battery = 0xff0000,
     .fault = 0xff0000,
-    .disconnected = 0x6b7280,
+    .disconnected = 0xff0000,
     .brightness = 32,
     .blink_starting = false,
     .blink_online = false,
     .blink_on_battery = false,
     .blink_low_battery = true,
     .blink_fault = true,
-    .blink_disconnected = false,
+    .blink_disconnected = true,
 };
 
 static NetworkSettings network = {
@@ -104,6 +104,14 @@ void settings_init() {
                 palette.brightness = legacy.brightness;
             }
         }
+    }
+    // Migrate only the previous factory colours, preserving custom ones.
+    if (palette.online==0x00b85a) palette.online=0x00ff00;
+    if (palette.on_battery==0xff9d00) palette.on_battery=0xff6000;
+    if (palette.low_battery==0xff3000) palette.low_battery=0xff0000;
+    if (palette.disconnected==0x6b7280 && !palette.blink_disconnected) {
+        palette.disconnected=0xff0000;
+        palette.blink_disconnected=true;
     }
     NetworkSettings stored_network = {};
     size = sizeof(stored_network);

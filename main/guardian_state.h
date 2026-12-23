@@ -23,7 +23,18 @@ enum class CommunicationEventType {
     Disconnected
 };
 
+struct NutIdentity {
+    char manufacturer[24];
+    char model[48];
+};
+
 struct GuardianSnapshot {
+    bool hid;
+    uint16_t measurements;
+    uint16_t capabilities;
+    char product[48];
+    uint32_t flags;
+    int extra[13];
     PowerCondition condition;
     bool data_valid;
     uint16_t usb_vid;
@@ -42,6 +53,7 @@ struct GuardianSnapshot {
     uint32_t recovery_count;
     uint32_t automatic_restarts;
     int last_usb_status;
+    NutIdentity nut;
 };
 
 struct GuardianOutage {

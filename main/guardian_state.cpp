@@ -1,4 +1,6 @@
 #include "guardian_state.h"
+#include "ups_profile.h"
+#include "esp_log.h"
 
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -88,6 +90,12 @@ static void persist_communication_events() {
 void guardian_state_init() {
     state_mutex = xSemaphoreCreateMutex();
     state = {
+        .hid = false,
+        .measurements = 0,
+        .capabilities = 0,
+        .product = {},
+        .flags = 0,
+        .extra = {},
         .condition = PowerCondition::Starting,
         .data_valid = false,
         .usb_vid = 0,
@@ -106,6 +114,7 @@ void guardian_state_init() {
         .recovery_count = 0,
         .automatic_restarts = 0,
         .last_usb_status = 0,
+        .nut = {},
     };
     outage_count = 0;
     communication_count = 0;
@@ -113,6 +122,11 @@ void guardian_state_init() {
     size_t stored_size = sizeof(stored);
     nvs_handle_t nvs;
     if (nvs_open(OUTAGE_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
+        NutIdentity id{};
+        size_t len=sizeof(id);
+        if (nvs_get_blob(nvs,"nut_id_v1",&id,&len)==ESP_OK && len==sizeof(id) &&
+            *id.manufacturer && *id.model && !id.manufacturer[sizeof(id.manufacturer)-1] &&
+            !id.model[sizeof(id.model)-1]) state.nut=id;
         if (nvs_get_blob(nvs, "outages", &stored, &stored_size) == ESP_OK &&
             stored.version == 1 && stored.count <= 10) {
             outage_count = stored.count;
@@ -179,8 +193,21 @@ void guardian_state_update(const GuardianSnapshot &snapshot) {
         outage_history[outage_count - 1].ended_epoch = now;
         changed = true;
     }
+    auto id=state.nut;
+    const bool new_identity=ups::bind_identity(id,snapshot);
     state = snapshot;
+    state.nut=id;
     xSemaphoreGive(state_mutex);
+    if (new_identity) {
+        nvs_handle_t nvs;
+        esp_err_t err=nvs_open(OUTAGE_NAMESPACE,NVS_READWRITE,&nvs);
+        if (err==ESP_OK) {
+            err=nvs_set_blob(nvs,"nut_id_v1",&id,sizeof(id));
+            if (err==ESP_OK) err=nvs_commit(nvs);
+            nvs_close(nvs);
+        }
+        if (err!=ESP_OK) ESP_LOGE("guardian","Identidad NUT solo en RAM: %s",esp_err_to_name(err));
+    }
     if (changed) persist_outages();
 }
 
