@@ -296,6 +296,7 @@ const char *guardian_communication_event_name(CommunicationEventType type) {
         case CommunicationEventType::Recovery: return "recuperación del endpoint USB";
         case CommunicationEventType::AutomaticRestart: return "reinicio automático del bus USB";
         case CommunicationEventType::Disconnected: return "dispositivo USB desconectado";
+        case CommunicationEventType::HostRecovery: return "recuperación automática de USB Host";
     }
     return "evento desconocido";
 }

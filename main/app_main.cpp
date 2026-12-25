@@ -17,9 +17,8 @@ extern "C" void app_main() {
     status_led_start();
     ESP_LOGI("guardian", "Iniciando red");
     wifi_manager_start();
+    usb_monitor_start();
     web_server_start();
     nut_server_start();
-    ESP_LOGI("guardian", "Red y servicios iniciados; preparando USB Host");
-    usb_monitor_start();
     ESP_LOGI("guardian", "ESP Power Guardian %s iniciado", EPG_VERSION);
 }

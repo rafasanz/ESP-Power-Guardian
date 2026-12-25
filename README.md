@@ -1,8 +1,25 @@
 # ESP Power Guardian
 
-Versión estable **1.3.12** para ESP32-S3. Incluye el controlador APC HID,
+Versión estable **1.3.15** para ESP32-S3. Incluye el controlador APC HID,
 diagnóstico USB y motivo de reinicio. En el BX700U-GR se verificó la transición
 `OL → OB DISCHRG → OL` en la web y NUT con informes Feature e Interrupt.
+
+Para actualizar por OTA usa [ESP-Power-Guardian-1.3.15.bin](https://github.com/rafasanz/ESP-Power-Guardian/releases/download/v1.3.15/ESP-Power-Guardian-1.3.15.bin).
+Es una imagen de aplicación, no una imagen completa para placas sin programar.
+Tras reiniciar, espera al menos 25 s antes de evaluar el estado del APC:
+NUT puede indicar `OFF` mientras aún no hay datos válidos. Comprueba en
+`/api/status` que `data_valid` sea verdadero y `internal_comm_lost` sea 0.
+
+La candidata se probó con el APC durante más de 55 h de actividad continua
+del ESP32 y un corte de unos 80 s. No se registraron reinicios inesperados.
+Se verificó el ciclo manual de USB Host; la recuperación automática se probó
+con casos simulados, no con una pérdida interna real durante ese ensayo.
+
+**Incidencia conocida tras OTA:** en la actualización a 1.3.15 el BX700U-GR
+no se detectó tras el reinicio por software (`usb_vid: 0000`). Un RESET
+manual del ESP32, manteniendo el USB conectado y sin reiniciar el SAI,
+restableció la comunicación. Este caso es distinto de `CommunicationLost`
+con un dispositivo ya detectado.
 
 Firmware libre para ESP32-S3 que supervisa un sistema de alimentación
 ininterrumpida (SAI) mediante USB Host y publica su estado en la red local.
@@ -229,10 +246,15 @@ con secuencia y tiempo desde arranque. `armed` indica una lectura pendiente.
 Desde 1.3.6-dev, si el APC indica `CommunicationLost`, se invalidan las
 lecturas, se conserva el diagnóstico `internal_comm_lost: 1` y NUT anuncia
 `OFF` sin medidas eléctricas. No se registra un corte por este motivo.
-Tras 30 segundos sin cambios se intenta una reapertura USB por episodio,
-esperando hasta siete segundos a que terminen las transferencias. Se requiere
-un informe válido con el bit desactivado para volver a publicar medidas.
-Reabrir la interfaz no interrumpe la alimentación ni reinicia el SAI.
+Desde 1.3.15, tras 30 s de comunicación HID perdida u obsoleta, el
+cliente deja de enviar solicitudes y espera hasta 12 s para drenar las
+transferencias. Si termina el cierre, el daemon desinstala y reinstala USB
+Host con la misma secuencia escalonada que en el control manual. No se
+ordena reiniciar el SAI. El intento se registra en el historial y en
+`host_auto_attempts`; `host_cycles` incluye también ciclos manuales y por
+bus vacío. No se reintenta hasta observar 60 s de lecturas válidas.
+No se activa por valores constantes, una parada manual o una OTA. Si
+el APC indicó pérdida interna se exige una lectura válida que la descarte.
 Los eventos de interrupción no sustituyen por sí solos al estado periódico.
 
 Para registrar la API, HID y NUT en el ordenador durante una prueba:
@@ -271,7 +293,7 @@ Ambos watchdogs conservan sus umbrales.
 En 1.3.12, tras 15 s sin dispositivo enumerado, el cliente se retira
 y el daemon libera los dispositivos y reinstala USB Host una vez por
 episodio. No corta la alimentación física del APC. Si hay CommunicationLost
-con el dispositivo abierto, mantiene la recuperación del endpoint y reduce
+con el dispositivo abierto, reduce
 el sondeo HID a un ciclo cada 3 s. NUT libera el búfer antes de eliminar la tarea.
 LED predeterminado: desconectado rojo intermitente, comunicación obsoleta
 morado intermitente, recuperación azul intermitente, alarma doble destello.
@@ -395,9 +417,30 @@ generó `build.ninja`, ejecuta `ninja -C C:/espguardian/esp32-s3-super-mini app`
 con el entorno de ESP-IDF y el módulo Python esptool disponible. La imagen
 queda en `C:/espguardian/esp32-s3-super-mini/esp_power_guardian.bin`.
 
-Desde 1.3.6-dev, el firmware que recibe
-una OTA espera hasta ocho segundos para cerrar el USB antes de seleccionar
-la partición nueva. Si no puede cerrarlo, cancela la activación.
+En 1.3.15 el arranque escalonado inicia USB Host a los 10 s,
+Interrupt a los 15 s y el descriptor HID y las primeras lecturas a los 20 s.
+Hay una lectura intermedia a los 22,5 s y sondeo normal desde los 25 s.
+No se supervisa el SAI durante la espera inicial. En Datos técnicos se puede
+detener y reanudar USB Host sin reiniciar la placa. Reanuda antes de otra OTA.
+`GET /api/usb/boot` conserva los tiempos desde el arranque (ms, cero si no se
+observó) y los primeros 64 paquetes Interrupt (hasta 8 bytes por paquete).
+El sondeo normal conserva red, batería y alarmas cada segundo; carga, frecuencia
+y salida cada 10 s y parámetros nominales cada 5 min. Los informes extra se
+solicitan para un ciclo desde Datos técnicos. El último ciclo aparece en
+`/api/hid/raw`. Limita el acceso a la red local de confianza.
+
+Desde 1.3.13-dev el receptor OTA detiene las consultas, drena transferencias,
+libera la interfaz y espera a que el daemon desinstale USB Host antes de
+escribir la imagen. Si en 12 s no se confirma el cierre, devuelve HTTP 503.
+El LED parpadea en cian durante el mantenimiento. Si falla la recepción,
+validación o activación, solicita reinstalar el controlador y reanudar el sondeo.
+No se corta físicamente la alimentación del SAI. La primera actualización
+desde 1.3.12 sigue utilizando el receptor antiguo.
+
+En Datos técnicos, `last_ota_stage` muestra la última fase guardada en NVS
+leída al arrancar. `last_twdt_tasks` identifica las tareas en ejecución en
+ambas CPU durante la última captura disponible de TASK_WDT, no necesariamente
+las causantes. Un corte de alimentación puede impedir recuperar esa captura.
 
 Para grabar una placa en modo BOOT:
 

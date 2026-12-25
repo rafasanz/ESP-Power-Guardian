@@ -8,6 +8,7 @@
 
 #include "guardian_state.h"
 #include "settings.h"
+#include "usb_monitor.h"
 
 static const char *TAG = "status_led";
 static rmt_channel_handle_t channel;
@@ -133,6 +134,7 @@ static void led_task(void *) {
             const auto phase=now_ms%1500;
             if (phase>=450 || (phase>=150 && phase<300)) rgb=0;
         } else if (blinking && ((now_ms / 500) % 2 != 0)) rgb = 0;
+        if (usb_ota_active()) rgb=(now_ms/250)%2 ? 0 : 0x00ffff;
         uint64_t signature = (static_cast<uint64_t>(rgb) << 8) | p.brightness;
         if (signature != previous_signature) {
             uint8_t scale = p.brightness;

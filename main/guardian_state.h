@@ -20,7 +20,8 @@ enum class CommunicationEventType {
     Restored,
     Recovery,
     AutomaticRestart,
-    Disconnected
+    Disconnected,
+    HostRecovery
 };
 
 struct NutIdentity {

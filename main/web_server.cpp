@@ -23,6 +23,7 @@
 #include "ups_profile.h"
 
 static const char *TAG = "web";
+static char last_stage[80]{}, last_twdt[80]{};
 
 static const char PAGE[] = R"HTML(<!doctype html><html lang="es"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -169,6 +170,7 @@ static esp_err_t status_handler(httpd_req_t *request) {
     const std::string escaped_status = json_escape(qx_status);
     const std::string escaped_reply = json_escape(qx_reply);
     std::string extra=std::string(",\"idf_version\":\"")+esp_get_idf_version()+"\"";
+    extra+=",\"last_ota_stage\":\""+json_escape(last_stage)+"\",\"last_twdt_tasks\":\""+json_escape(last_twdt)+"\"";
 #if CONFIG_ESP_CONSOLE_UART_DEFAULT && CONFIG_ESP_CONSOLE_SECONDARY_NONE && !CONFIG_USJ_ENABLE_USB_SERIAL_JTAG
     extra += ",\"usb_console_isolated\":true";
 #else
@@ -183,6 +185,7 @@ static esp_err_t status_handler(httpd_req_t *request) {
     }
     char stats[224];
     usb_diagnostics(stats,sizeof(stats));
+    extra+=usb_manual_stopped() ? ",\"usb_manual_stop\":true" : ",\"usb_manual_stop\":false";
     extra+=stats;
     extra+=",\"heap_free\":"+std::to_string(esp_get_free_heap_size())+
            ",\"heap_min\":"+std::to_string(esp_get_minimum_free_heap_size())+
@@ -486,51 +489,92 @@ static esp_err_t wifi_scan_handler(httpd_req_t *request) {
     return httpd_resp_send(request, json.data(), json.size());
 }
 
-static void delayed_restart_task(void *) {
-    vTaskDelay(pdMS_TO_TICKS(2000));
-    ESP_LOGI(TAG, "Reinicio diferido después de OTA");
-    esp_restart();
+static void ota_stage(const char *stage) {
+    nvs_handle_t h;
+    if (nvs_open("guardian",NVS_READWRITE,&h)!=ESP_OK) return;
+    if (nvs_set_str(h,"ota_stage",stage)!=ESP_OK || nvs_commit(h)!=ESP_OK)
+        ESP_LOGW(TAG,"Error registrando fase OTA");
+    nvs_close(h);
 }
 
 static esp_err_t ota_handler(httpd_req_t *request) {
-    usb_monitor_set_maintenance(true);
     const esp_partition_t *partition = esp_ota_get_next_update_partition(nullptr);
-    esp_ota_handle_t handle;
-    if (!partition || !request->content_len || request->content_len>partition->size ||
-        esp_ota_begin(partition, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) {
-        usb_monitor_set_maintenance(false);
-        return ESP_FAIL;
+    if (!partition || !request->content_len || request->content_len>partition->size)
+        return httpd_resp_send_err(request,HTTPD_400_BAD_REQUEST,"Tamaño OTA no válido");
+    if (!usb_monitor_pause_for_ota()) {
+        httpd_resp_set_status(request,"503 Service Unavailable");
+        httpd_resp_sendstr(request,"OTA cancelada: no se confirmó el cierre USB");
+        return ESP_FAIL; // close socket: body was not consumed
     }
+    auto fail=[request](const char *stage) {
+        ota_stage(stage);
+        usb_monitor_resume_after_ota();
+        httpd_resp_send_err(request,HTTPD_500_INTERNAL_SERVER_ERROR,stage);
+        return ESP_FAIL;
+    };
+    ota_stage("USB detenido; escritura");
+    esp_ota_handle_t handle;
+    if (esp_ota_begin(partition,OTA_WITH_SEQUENTIAL_WRITES,&handle)!=ESP_OK)
+        return fail("Error al iniciar OTA");
     char buffer[2048];
     int remaining = request->content_len;
     while (remaining > 0) {
         int chunk = remaining > static_cast<int>(sizeof(buffer)) ? sizeof(buffer) : remaining;
         int received = httpd_req_recv(request, buffer, chunk);
-        if (received <= 0 || esp_ota_write(handle, buffer, received) != ESP_OK) {
+        if (received<=0 || esp_ota_write(handle, buffer, received) != ESP_OK) {
             esp_ota_abort(handle);
-            usb_monitor_set_maintenance(false);
-            return ESP_FAIL;
+            return fail(received<=0 ? "Recepción interrumpida" : "Error de escritura");
         }
         remaining -= received;
     }
-    if (esp_ota_end(handle) != ESP_OK || !usb_monitor_pause_for_ota() ||
-        esp_ota_set_boot_partition(partition) != ESP_OK) {
-        usb_monitor_set_maintenance(false);
-        return ESP_FAIL;
+    ota_stage("Validando imagen");
+    if (esp_ota_end(handle)!=ESP_OK) return fail("Imagen OTA no válida");
+    ota_stage("Seleccionando partición");
+    if (esp_ota_set_boot_partition(partition)!=ESP_OK) return fail("Error al activar imagen");
+    ota_stage("Imagen activada; reinicio solicitado");
+    // The boot partition is committed even if the HTTP peer disappeared.
+    httpd_resp_sendstr(request,"Firmware instalado. Reiniciando…");
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
+}
+
+static esp_err_t usb_control(httpd_req_t *req) {
+    char action[12]{};
+    if (httpd_req_get_hdr_value_str(req,"X-USB-Action",action,sizeof(action))!=ESP_OK)
+        return httpd_resp_send_err(req,HTTPD_403_FORBIDDEN,"Falta acción USB");
+    if (!strcmp(action,"extra")) {
+        usb_request_extra();
+        return httpd_resp_sendstr(req,"Informes adicionales solicitados para el próximo ciclo.");
     }
-    esp_err_t response =
-        httpd_resp_sendstr(request, "Firmware instalado. Reiniciando…");
-    if (response != ESP_OK) {
-        usb_monitor_set_maintenance(false);
-        return response;
+    bool start=!strcmp(action,"start");
+    if (!start && strcmp(action,"stop")) return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Acción no válida");
+    if (!usb_manual_control(start)) {
+        httpd_resp_set_status(req,"409 Conflict");
+        return httpd_resp_sendstr(req,"Control USB no disponible o cierre no confirmado");
     }
-    if (xTaskCreate(delayed_restart_task, "ota_restart", 2048, nullptr, 8, nullptr) !=
-        pdPASS) {
-        ESP_LOGE(TAG, "No se pudo programar el reinicio posterior a la OTA");
-        usb_monitor_set_maintenance(false);
-        return ESP_FAIL;
+    return httpd_resp_sendstr(req,start ? "Reanudando USB Host" : "USB Host detenido");
+}
+
+static esp_err_t usb_boot_handler(httpd_req_t *req) {
+    BootHid b{};
+    usb_boot_copy(b);
+    char buf[384];
+    snprintf(buf,sizeof(buf),"{\"host\":%u,\"open\":%u,\"interrupt\":%u,\"descriptor\":%u,"
+        "\"first_query\":%u,\"normal\":%u,\"ac\":%u,\"discharge\":%u,\"inputs\":[",
+        unsigned(b.host),unsigned(b.opened),unsigned(b.interrupt),unsigned(b.descriptor),
+        unsigned(b.first_query),unsigned(b.normal),unsigned(b.ac),unsigned(b.discharge));
+    std::string body=buf;
+    for (unsigned i=0;i<b.count;i++) {
+        const auto &p=b.packets[i];
+        int n=snprintf(buf,sizeof(buf),"%s{\"ms\":%u,\"hex\":\"",i?",":"",unsigned(p.ms));
+        for (int j=0;j<p.size;j++) n+=snprintf(buf+n,sizeof(buf)-n,"%02X",p.data[j]);
+        body+=buf;
+        body+="\"}";
     }
-    return ESP_OK;
+    body+="]}";
+    httpd_resp_set_type(req,"application/json");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    return httpd_resp_sendstr(req,body.c_str());
 }
 
 static esp_err_t raw_handler(httpd_req_t *request) {
@@ -580,9 +624,17 @@ static esp_err_t descriptor_handler(httpd_req_t *request) {
 }
 
 void web_server_start() {
+    nvs_handle_t h;
+    if (nvs_open("guardian",NVS_READONLY,&h)==ESP_OK) {
+        size_t n=sizeof(last_stage);
+        nvs_get_str(h,"ota_stage",last_stage,&n);
+        n=sizeof(last_twdt);
+        nvs_get_str(h,"last_twdt",last_twdt,&n);
+        nvs_close(h);
+    }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 11264;
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 20;
     config.lru_purge_enable = true;
     httpd_handle_t server = nullptr;
     esp_err_t result = httpd_start(&server, &config);
@@ -591,6 +643,8 @@ void web_server_start() {
         return;
     }
     const httpd_uri_t routes[] = {
+        {.uri="/api/usb/boot", .method=HTTP_GET, .handler=usb_boot_handler, .user_ctx=nullptr},
+        {.uri="/api/usb/control", .method=HTTP_POST, .handler=usb_control, .user_ctx=nullptr},
         {.uri="/api/boots", .method=HTTP_GET, .handler=boot_handler, .user_ctx=nullptr},
         {.uri="/api/hid/raw", .method=HTTP_GET, .handler=raw_handler, .user_ctx=nullptr},
         {.uri="/api/hid/report-descriptor", .method=HTTP_GET, .handler=descriptor_handler, .user_ctx=nullptr},

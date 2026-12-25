@@ -1,4 +1,5 @@
 #include "usb_monitor.h"
+#include "hid_recovery.h"
 
 #include <cstdarg>
 #include <atomic>
@@ -21,6 +22,19 @@
 static HidPower hid;
 
 static const char *TAG = "usb_qx";
+// Same running-task snapshot as ESP-IDF's TWDT report. Never touch NVS in an ISR.
+RTC_NOINIT_ATTR static volatile uint32_t task_magic;
+RTC_NOINIT_ATTR static volatile char running[2][16];
+extern "C" void IRAM_ATTR esp_task_wdt_isr_user_handler(void) {
+    task_magic=0;
+    for (int cpu=0;cpu<2;cpu++) {
+        const char *name=pcTaskGetName(xTaskGetCurrentTaskHandleForCore(cpu));
+        int i=0;
+        for (;name && i<15 && name[i];++i) running[cpu][i]=name[i];
+        running[cpu][i]=0;
+    }
+    task_magic=0x54574413;
+}
 static constexpr uint16_t SUPPORTED_VID = 0x0665;
 static constexpr uint16_t SUPPORTED_PID = 0x5161;
 static constexpr uint8_t QX_INTERFACE = 0;
@@ -46,6 +60,14 @@ static char last_qx_reply[128] = "";
 static std::mutex diagnostics_mux;
 static RawCycle pending_raw, published_raw;
 static HidTrace trace;
+static BootHid boot_hid{};
+static std::atomic<bool> extra_requested{}, manual{};
+static int64_t stage_base;
+void usb_boot_copy(BootHid &out) {
+    std::lock_guard<std::mutex> lock(diagnostics_mux);
+    out=boot_hid;
+}
+void usb_request_extra() { extra_requested=true; }
 void usb_copy_trace(HidTrace &out) {
     diagnostics_mux.lock();
     out=trace;
@@ -74,7 +96,13 @@ static portMUX_TYPE heartbeat_mux = portMUX_INITIALIZER_UNLOCKED;
 static int64_t client_heartbeat_ms;
 static bool client_started;
 static std::atomic<bool> maintenance_mode{false};
-static std::atomic<bool> pause_requested{false}, paused{false};
+enum class Pause { Idle, Requested, Stopping, Stopped, Cancel, Failed };
+static std::atomic<Pause> ota_pause{Pause::Idle};
+enum class HostCycle { Empty, Maintenance, HidLoss };
+static HostCycle cycle_kind; // published to daemon through cycle_requested
+static std::atomic<unsigned> auto_attempts{};
+bool usb_ota_active() { return maintenance_mode.load() && !manual.load(); }
+bool usb_manual_stopped() { return manual && ota_pause==Pause::Stopped; }
 static int64_t recovery_stable_since_ms;
 static constexpr uint32_t RECOVERY_RTC_MAGIC = 0x45504752;
 
@@ -104,8 +132,8 @@ static const char *previous_phase="sin registro";
 const char *usb_previous_wdt_phase() { return previous_phase; }
 
 struct UsbClient {
-    bool reopen_hid;
-    bool tried_reopen;
+    int64_t secondary_due, nominal_due;
+    bool restart_host;
     bool lost_latched;
     int64_t drain_deadline;
     bool power_hid;
@@ -149,20 +177,43 @@ static void update_client_heartbeat(bool started = true) {
     portEXIT_CRITICAL(&heartbeat_mux);
 }
 
-void usb_monitor_set_maintenance(bool enabled) {
-    if (!enabled) pause_requested=false;
+void usb_monitor_resume_after_ota() {
+    auto old=ota_pause.exchange(Pause::Cancel);
+    if (old==Pause::Requested || old==Pause::Failed || old==Pause::Idle)
+        ota_pause=Pause::Idle;
     const auto now=monotonic_ms();
     portENTER_CRITICAL(&heartbeat_mux);
-    maintenance_mode = enabled;
+    maintenance_mode = false;
     client_heartbeat_ms = now;
     portEXIT_CRITICAL(&heartbeat_mux);
 }
 
 bool usb_monitor_pause_for_ota() {
-    pause_requested=true;
-    const auto deadline=monotonic_ms()+8000;
-    while (!paused && monotonic_ms()<deadline) vTaskDelay(pdMS_TO_TICKS(50));
-    return paused;
+    if (ota_pause!=Pause::Idle || maintenance_mode.exchange(true)) return false;
+    ota_pause=Pause::Requested;
+    const auto deadline=monotonic_ms()+12000;
+    while (monotonic_ms()<deadline) {
+        if (ota_pause==Pause::Stopped) return true;
+        if (ota_pause==Pause::Failed) break;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    usb_monitor_resume_after_ota();
+    return false;
+}
+
+// HTTP handlers are serialized. Use the same drain barrier as OTA.
+bool usb_manual_control(bool start) {
+    if (start) {
+        if (!usb_manual_stopped()) return false;
+        usb_monitor_resume_after_ota();
+        manual=false;
+        return true;
+    }
+    if (ota_pause!=Pause::Idle || maintenance_mode || monotonic_ms()<10000) return false;
+    manual=true;
+    if (usb_monitor_pause_for_ota()) return true;
+    manual=false;
+    return false;
 }
 
 static void set_status(const char *format, ...) {
@@ -235,9 +286,9 @@ void usb_diagnostics(char *out, size_t size) {
     portEXIT_CRITICAL(&heartbeat_mux);
     const unsigned now=monotonic_ms();
     snprintf(out,size,",\"host_cycles\":%u,\"host_error\":%d,\"client_stack\":%u,\"daemon_stack\":%u,"
-             "\"client_age_ms\":%u,\"daemon_age_ms\":%u",
+             "\"client_age_ms\":%u,\"daemon_age_ms\":%u,\"host_auto_attempts\":%u",
              host_cycles.load(),cycle_error.load(),client_stack.load(),daemon_stack.load(),
-             now-unsigned(tick),now-daemon_tick.load());
+             now-unsigned(tick),now-daemon_tick.load(),auto_attempts.load());
 }
 
 static void daemon_task(void *) {
@@ -257,6 +308,12 @@ static void daemon_task(void *) {
         freeing=false;
         auto err=usb_host_uninstall();
         if (err==ESP_OK) {
+            if (cycle_kind==HostCycle::Maintenance) {
+                Pause expected=Pause::Stopping;
+                ota_pause.compare_exchange_strong(expected,Pause::Stopped);
+                // No USB library call until cancellation. On success we reboot here.
+                while (ota_pause==Pause::Stopped) vTaskDelay(pdMS_TO_TICKS(50));
+            }
             vTaskDelay(pdMS_TO_TICKS(500));
             usb_host_config_t cfg{};
             cfg.intr_flags=ESP_INTR_FLAG_LEVEL1;
@@ -265,6 +322,7 @@ static void daemon_task(void *) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
             ++host_cycles;
+            if (cycle_kind!=HostCycle::Empty) stage_base=monotonic_ms()-10000;
         }
         cycle_error=err;
         cycle_requested=false;
@@ -624,9 +682,9 @@ static bool release_device(UsbClient &context, bool temporary=false) {
     }
     if (!temporary) {
         context.address = 0;
-        context.tried_reopen=context.lost_latched=false;
+        context.lost_latched=false;
     }
-    context.reopen_hid=false;
+    context.restart_host=false;
     context.power_hid=false;
     context.control_event=false;
     context.input_event=false;
@@ -684,6 +742,14 @@ static void listen_interrupt(UsbClient &c,int64_t now) {
             event.ms=now;
             event.size=c.input_size;
             memcpy(event.data,c.input->data_buffer,event.size);
+            if (boot_hid.count<64) {
+                auto &e=boot_hid.packets[boot_hid.count++];
+                e.ms=now;
+                e.size=event.size>8 ? 8 : event.size;
+                memcpy(e.data,event.data,e.size);
+            }
+            if (event.size>=2 && event.data[0]==19 && event.data[1] && !boot_hid.ac) boot_hid.ac=now;
+            if (event.size>=3 && event.data[0]==6 && event.data[2] && !boot_hid.discharge) boot_hid.discharge=now;
         } else ++trace.errors;
         diagnostics_mux.unlock();
         if (!valid) { c.input_retry_ms=now+1000; return; }
@@ -692,6 +758,7 @@ static void listen_interrupt(UsbClient &c,int64_t now) {
     c.input_in_flight=armed;
     diagnostics_mux.lock();
     trace.armed=armed;
+    if (armed && !boot_hid.interrupt) boot_hid.interrupt=now;
     if (!armed) ++trace.errors;
     diagnostics_mux.unlock();
     if (!armed) c.input_retry_ms=now+1000;
@@ -720,6 +787,9 @@ static bool open_hid(UsbClient &c, int mps) {
             c.control->context=&c;
             open_interrupt(c,p,config->wTotalLength,i+len);
             c.next_query_ms=monotonic_ms()+250;
+            c.secondary_due=c.nominal_due=0;
+            std::lock_guard<std::mutex> lock(diagnostics_mux);
+            if (!boot_hid.opened) boot_hid.opened=monotonic_ms();
             return true;
         }
         i+=len;
@@ -773,23 +843,28 @@ static void poll_hid(UsbClient &c,int64_t now) {
             } else ++extra_index;
         }
         bool more=hid.next();
+        if (!more && extra_index==0 && !extra_requested.exchange(false)) extra_index=sizeof(extra_ids);
         if (!more) {
             while (extra_index<sizeof(extra_ids) && !hid.lengths[1][extra_ids[extra_index]]) ++extra_index;
         }
         if (!more && extra_index==sizeof(extra_ids)) {
             pending_raw.ms=now;
             diagnostics_mux.lock();
-            if (pending_raw.count!=published_raw.count ||
-                memcmp(pending_raw.reports,published_raw.reports,pending_raw.count*sizeof(RawReport)))
-                trace.changed_ms=now;
+            // Compare matching reports, not varying poll sets or padding.
+            if (!published_raw.count) trace.changed_ms=now;
             for (unsigned j=0;j<pending_raw.count;j++) {
                 const auto &r=pending_raw.reports[j];
+                for (unsigned k=0;k<published_raw.count;k++) {
+                    const auto &old=published_raw.reports[k];
+                    if (old.id==r.id && old.type==r.type &&
+                        (old.status!=r.status || old.size!=r.size || memcmp(old.bytes,r.bytes,r.size)))
+                        trace.changed_ms=now;
+                }
                 if (r.type!=3) continue;
                 if (r.status || !r.size || r.bytes[0]!=r.id) ++trace.feature_errors;
                 else ++trace.features;
             }
             published_raw=pending_raw;
-            const auto unchanged_ms=now-trace.changed_ms;
             diagnostics_mux.unlock();
             pending_raw.count=0;
             extra_index=0;
@@ -810,15 +885,9 @@ static void poll_hid(UsbClient &c,int64_t now) {
                 s.consecutive_failures++;
                 recovery_stable_since_ms=0;
                 set_status("APC: CommunicationLost, datos no fiables");
-                if (!c.tried_reopen && unchanged_ms>=30000 && !maintenance_mode) {
-                    c.tried_reopen=c.reopen_hid=true;
-                    c.drain_deadline=now+7000;
-                    ++s.recovery_count;
-                    guardian_record_communication_event(CommunicationEventType::Recovery);
-                }
             } else if (sampled) {
                 if (c.lost_latched || (!s.data_valid && s.last_update_ms)) guardian_record_communication_event(CommunicationEventType::Restored);
-                c.lost_latched=c.tried_reopen=false;
+                c.lost_latched=false;
                 s.data_valid=true;
                 s.last_update_ms=now;
                 if (!s.monitoring_started_ms) s.monitoring_started_ms=now;
@@ -843,13 +912,21 @@ static void poll_hid(UsbClient &c,int64_t now) {
                      hid.values[7],hid.values[8],hid.values[9],hid.values[0],hid.values[1],hid.values[2]);
             set_reply(msg);
             hid.cursor=0;
-            hid.seen=0;
-            memset(hid.values,0,sizeof(hid.values));
             c.next_query_ms=now+(blocked ? 3000 : POLL_INTERVAL_MS);
+            // Keep the 4 s freshness barrier intact during the staged start.
+            if (now<stage_base+25000 && !blocked)
+                c.next_query_ms=now<stage_base+22500 ? stage_base+22500 : stage_base+25000;
         }
     }
     if (now<c.next_query_ms) return;
-    if (c.descriptor_length || hid.cursor==0) c.query_deadline_ms=now+QUERY_TIMEOUT_MS;
+    if (c.descriptor_length || hid.cursor==0) {
+        c.query_deadline_ms=now+QUERY_TIMEOUT_MS;
+        if (!c.descriptor_length) {
+            hid.start_cycle(now>=c.secondary_due,now>=c.nominal_due);
+            if (now>=c.secondary_due) c.secondary_due=now+10000;
+            if (now>=c.nominal_due) c.nominal_due=now+300000;
+        }
+    }
     auto setup=reinterpret_cast<usb_setup_packet_t *>(t->data_buffer);
     bool desc=c.descriptor_length!=0;
     bool extra=!desc && !hid.next();
@@ -872,6 +949,10 @@ static void poll_hid(UsbClient &c,int64_t now) {
     }
     t->num_bytes=bytes;
     if (usb_host_transfer_submit_control(c.client,t)==ESP_OK) {
+        std::lock_guard<std::mutex> lock(diagnostics_mux);
+        if (desc && !boot_hid.descriptor) boot_hid.descriptor=now;
+        if (!desc && !boot_hid.first_query) boot_hid.first_query=now;
+        if (!desc && now>=stage_base+25000 && !boot_hid.normal) boot_hid.normal=now;
         c.control_in_flight=true;
         c.recovery_deadline_ms=now+RECOVERY_TIMEOUT_MS;
     } else {
@@ -898,7 +979,7 @@ static void open_device(UsbClient &context, int64_t now_ms) {
     snapshot.usb_vid = descriptor->idVendor;
     snapshot.usb_pid = descriptor->idProduct;
     snapshot.hid=snapshot.usb_vid==0x051d && snapshot.usb_pid==2;
-    if (!snapshot.hid) context.lost_latched=context.tried_reopen=false;
+    if (!snapshot.hid) context.lost_latched=false;
     if (!context.lost_latched) snapshot.flags=0;
     snapshot.capabilities=snapshot.usb_vid==SUPPORTED_VID && snapshot.usb_pid==SUPPORTED_PID ? 127 : 0;
     snapshot.product[0]=0;
@@ -983,6 +1064,7 @@ static void client_task(void *) {
     int64_t empty_since=last_yield;
     int64_t last_stack_check=0;
     bool cycled=false;
+    HidRecovery recovery;
 
     while (true) {
         // A stream of immediately ready events must not starve idle tasks.
@@ -1014,6 +1096,7 @@ static void client_task(void *) {
             if (!context.control_in_flight && !context.input_in_flight && now_ms>=next_close) {
                 next_close=now_ms+250;
                 if (release_device(context)) {
+                    recovery.lost_since=recovery.healthy_since=-1;
                     empty_since=now_ms;
                     cycled=false;
                     next_scan=now_ms+1000;
@@ -1029,17 +1112,47 @@ static void client_task(void *) {
 
         // Drain callbacks on the USB client task; never free a pending transfer.
         // APC sends an interrupt roughly every four seconds even when idle.
-        const bool pause=pause_requested;
-        if (!pause) paused=false;
-        if (pause || context.reopen_hid) {
+        const bool pause=ota_pause==Pause::Requested;
+        if (pause || context.restart_host) {
             rtc_phase=PHASE_MAGIC+Close;
             if (!pause && now_ms>=context.drain_deadline) {
-                context.reopen_hid=false;
+                context.restart_host=false;
                 set_status("HID: no se pudo finalizar el cierre USB");
             } else if (!context.input_in_flight && !context.control_in_flight && now_ms>=next_close) {
                 next_close=now_ms+250;
                 if (context.device && release_device(context,true)) context.open_requested=true;
-                if (!context.device && pause) paused=true;
+                if (!context.device) {
+                    Pause expected=Pause::Requested;
+                    if (pause && !ota_pause.compare_exchange_strong(expected,Pause::Stopping)) continue;
+                    const bool latched=context.lost_latched;
+                    if (usb_host_client_deregister(context.client)==ESP_OK) {
+                        recovery.lost_since=recovery.healthy_since=-1;
+                        context={};
+                        publish_disconnected(false);
+                        if (!pause) {
+                            context.lost_latched=latched;
+                            auto state=guardian_state_get();
+                            state.condition=PowerCondition::Recovering;
+                            guardian_state_update(state);
+                            set_status("APC: reiniciando USB Host");
+                        } else set_status(manual ? "USB detenido manualmente" : "OTA: deteniendo USB Host");
+                        cycle_kind=pause ? HostCycle::Maintenance : HostCycle::HidLoss;
+                        cycle_done=false;
+                        cycle_requested=true;
+                        while (!cycle_done) vTaskDelay(pdMS_TO_TICKS(50));
+                        while (usb_host_client_register(&config,&context.client)!=ESP_OK)
+                            vTaskDelay(pdMS_TO_TICKS(500));
+                        empty_since=monotonic_ms();
+                        cycled=!pause;
+                        next_scan=0;
+                        publish_disconnected(false);
+                        set_status("Buscando dispositivo USB");
+                    } else if (!pause) set_status("APC: no se pudo retirar el cliente USB");
+                    if (!pause) continue;
+                    expected=Pause::Stopping;
+                    if (!ota_pause.compare_exchange_strong(expected,Pause::Failed))
+                        ota_pause=Pause::Idle;
+                }
             }
             continue;
         }
@@ -1064,6 +1177,7 @@ static void client_task(void *) {
                 state.condition=PowerCondition::Recovering;
                 guardian_state_update(state);
                 set_status("Reiniciando controlador USB Host");
+                cycle_kind=HostCycle::Empty;
                 cycle_done=false;
                 cycle_requested=true;
                 while (!cycle_done) vTaskDelay(pdMS_TO_TICKS(50));
@@ -1083,9 +1197,20 @@ static void client_task(void *) {
 
         if (context.power_hid) {
             rtc_phase=PHASE_MAGIC+Hid;
-            listen_interrupt(context,now_ms);
-            poll_hid(context,now_ms);
+            if (now_ms>=stage_base+15000) listen_interrupt(context,now_ms);
+            if (now_ms>=stage_base+20000) poll_hid(context,now_ms);
             mark_stale_if_needed(now_ms);
+            auto state=guardian_state_get();
+            if ((state.data_valid || state.condition==PowerCondition::CommunicationLost) &&
+                recovery.observe(now_ms,state.data_valid,!maintenance_mode && ota_pause==Pause::Idle)) {
+                context.restart_host=true;
+                context.drain_deadline=now_ms+12000;
+                ++auto_attempts;
+                ++state.recovery_count;
+                guardian_state_update(state);
+                guardian_record_communication_event(CommunicationEventType::HostRecovery);
+                set_status("APC: esperando cierre de transferencias para recuperar USB Host");
+            }
             continue;
         }
         rtc_phase=PHASE_MAGIC+Qx;
@@ -1160,8 +1285,12 @@ static void client_task(void *) {
 }
 
 static void usb_start_task(void *) {
-    // Let the peripheral settle after the host PHY drops during a warm reboot.
-    if (esp_reset_reason()==ESP_RST_SW) vTaskDelay(pdMS_TO_TICKS(1500));
+    set_status("Diagnóstico: espera inicial USB");
+    while (monotonic_ms()<10000) vTaskDelay(pdMS_TO_TICKS(50));
+    {
+        std::lock_guard<std::mutex> lock(diagnostics_mux);
+        boot_hid.host=monotonic_ms();
+    }
     usb_host_config_t config{};
     config.intr_flags=ESP_INTR_FLAG_LEVEL1;
     while (true) {
@@ -1190,6 +1319,17 @@ static void record_boot(esp_reset_reason_t reason, unsigned phase, unsigned bus)
     Entry log[12]{};
     nvs_handle_t handle;
     if (nvs_open("guardian",NVS_READWRITE,&handle)!=ESP_OK) return;
+    if (reason==ESP_RST_TASK_WDT && task_magic==0x54574413) {
+        char names[32]{};
+        for (int i=0;i<15;i++) {
+            names[i]=running[0][i];
+            names[16+i]=running[1][i];
+        }
+        char text[64];
+        snprintf(text,sizeof(text),"CPU0: %s, CPU1: %s",names,names+16);
+        nvs_set_str(handle,"last_twdt",text);
+    }
+    task_magic=0;
     size_t size=sizeof(log);
     auto err=nvs_get_blob(handle,"boots12",log,&size);
     if (err==ESP_ERR_NVS_NOT_FOUND || (err==ESP_OK && size==sizeof(log))) {

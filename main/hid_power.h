@@ -113,6 +113,14 @@ struct HidPower {
         auto f=fields[cursor];
         return (lengths[f.type/2][f.id]+7)/8 + (f.id!=0);
     }
+    // Only slow metrics may survive a poll boundary. Never reuse AC, Lost or alarms.
+    void start_cycle(bool secondary, bool nominal) {
+        constexpr unsigned slow=(1u<<Load)|(1u<<Frequency)|(1u<<OutputV);
+        constexpr unsigned fixed=((1u<<Count)-1) & ~((1u<<Nominal)-1);
+        seen &= (secondary ? 0u : slow) | (nominal ? 0u : fixed);
+        for (int k=0;k<Count;k++) if (!(seen & (1u<<k))) values[k]=0;
+        cursor=0;
+    }
     bool next() {
         for (;cursor<Count;cursor++)
             if (fields[cursor].bits && !(seen & (1u<<cursor))) return true;

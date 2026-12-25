@@ -1,7 +1,24 @@
 #include "ups_profile.h"
+#include "hid_recovery.h"
 #include <cassert>
 
 int main() {
+    HidRecovery policy;
+    assert(!policy.observe(0,false,true));
+    assert(!policy.observe(29999,false,true));
+    assert(!policy.observe(30000,true,true)); // transient loss
+    assert(!policy.observe(31000,false,true));
+    assert(!policy.observe(61000,false,false)); // maintenance
+    assert(policy.observe(61001,false,true));
+    assert(!policy.observe(360000,false,true)); // prolonged loss
+    assert(!policy.observe(361000,true,true));
+    assert(!policy.observe(420999,true,true));
+    assert(!policy.observe(421000,false,true));
+    assert(!policy.observe(451000,false,true)); // unstable recovery
+    assert(!policy.observe(452000,true,true));
+    assert(!policy.observe(512000,true,true));
+    assert(!policy.observe(513000,false,true));
+    assert(policy.observe(543000,false,true));
     NutIdentity id{};
     GuardianSnapshot device{};
     assert(!ups::bind_identity(id,device));
@@ -125,6 +142,13 @@ int main() {
     assert(h.sample(s) && s.condition==PowerCondition::OnBattery);
     h.values[HidPower::Low]=1;
     assert(h.sample(s) && s.condition==PowerCondition::LowBattery);
-    h.seen=0;
+    h.seen=(1u<<HidPower::Count)-1;
+    h.start_cycle(false,false);
+    assert((h.seen & (1u<<HidPower::Load)) && (h.seen & (1u<<HidPower::Watts)));
+    assert(!(h.seen & (1u<<HidPower::Lost)) && !h.sample(s));
+    h.start_cycle(true,false);
+    assert(!(h.seen & (1u<<HidPower::Load)) && (h.seen & (1u<<HidPower::Watts)));
+    h.start_cycle(true,true);
+    assert(!h.seen);
     assert(!h.sample(s));
 }
