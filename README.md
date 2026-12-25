@@ -1,25 +1,26 @@
 # ESP Power Guardian
 
-Versión estable **1.3.15** para ESP32-S3. Incluye el controlador APC HID,
-diagnóstico USB y motivo de reinicio. En el BX700U-GR se verificó la transición
+Versión estable **1.3.16** para ESP32-S3. El USB Host espera a que el cliente y la tarea
+de eventos estén listos antes de activar el puerto (~12 s). Los informes
+Interrupt empiezan hacia los 17 s y las consultas HID hacia los 22 s.
+Comprueba `usb_port_ms`, `usb_new` y `usb_opens` en `/api/status`.
+La recuperación específica tras OTA requiere que la versión de origen
+haya guardado el contexto del SAI (a partir de 1.3.16-dev).
+
+Con la candidata y el APC BX700U-GR se verificó la transición
 `OL → OB DISCHRG → OL` en la web y NUT con informes Feature e Interrupt.
 
-Para actualizar por OTA usa [ESP-Power-Guardian-1.3.15.bin](https://github.com/rafasanz/ESP-Power-Guardian/releases/download/v1.3.15/ESP-Power-Guardian-1.3.15.bin).
+Para actualizar por OTA usa [ESP-Power-Guardian-1.3.16.bin](https://github.com/rafasanz/ESP-Power-Guardian/releases/download/v1.3.16/ESP-Power-Guardian-1.3.16.bin).
 Es una imagen de aplicación, no una imagen completa para placas sin programar.
-Tras reiniciar, espera al menos 25 s antes de evaluar el estado del APC:
+Tras reiniciar, espera al menos 30 s antes de evaluar el estado del APC:
 NUT puede indicar `OFF` mientras aún no hay datos válidos. Comprueba en
 `/api/status` que `data_valid` sea verdadero y `internal_comm_lost` sea 0.
 
-La candidata se probó con el APC durante más de 55 h de actividad continua
-del ESP32 y un corte de unos 80 s. No se registraron reinicios inesperados.
-Se verificó el ciclo manual de USB Host; la recuperación automática se probó
-con casos simulados, no con una pérdida interna real durante ese ensayo.
-
-**Incidencia conocida tras OTA:** en la actualización a 1.3.15 el BX700U-GR
-no se detectó tras el reinicio por software (`usb_vid: 0000`). Un RESET
-manual del ESP32, manteniendo el USB conectado y sin reiniciar el SAI,
-restableció la comunicación. Este caso es distinto de `CommunicationLost`
-con un dispositivo ya detectado.
+En 1.3.15 el APC podía quedar sin detectar tras la OTA. En dos actualizaciones
+consecutivas a la candidata 1.3.16 se detectó al primer intento, sin RESET.
+En la segunda, `ota_context: 1` y `pre_ota_usb: "051d:0002"` confirmaron
+la identidad previa. No fue necesario activar los reintentos de recuperación.
+La falta de detección USB es distinta de `CommunicationLost` en un SAI ya detectado.
 
 Firmware libre para ESP32-S3 que supervisa un sistema de alimentación
 ininterrumpida (SAI) mediante USB Host y publica su estado en la red local.
@@ -417,9 +418,9 @@ generó `build.ninja`, ejecuta `ninja -C C:/espguardian/esp32-s3-super-mini app`
 con el entorno de ESP-IDF y el módulo Python esptool disponible. La imagen
 queda en `C:/espguardian/esp32-s3-super-mini/esp_power_guardian.bin`.
 
-En 1.3.15 el arranque escalonado inicia USB Host a los 10 s,
-Interrupt a los 15 s y el descriptor HID y las primeras lecturas a los 20 s.
-Hay una lectura intermedia a los 22,5 s y sondeo normal desde los 25 s.
+En 1.3.16 el arranque escalonado inicia USB Host a los 10 s y activa el
+puerto hacia los 12 s. En el APC, Interrupt comienza hacia los 17 s, las
+primeras consultas HID hacia los 22 s y el sondeo normal hacia los 27 s.
 No se supervisa el SAI durante la espera inicial. En Datos técnicos se puede
 detener y reanudar USB Host sin reiniciar la placa. Reanuda antes de otra OTA.
 `GET /api/usb/boot` conserva los tiempos desde el arranque (ms, cero si no se

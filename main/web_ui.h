@@ -173,6 +173,8 @@ if(s.last_twdt_tasks)$('tResetReason').textContent+=' · Última captura TWDT: '
 if(!$('usbHealth'))$('tResetReason').parentElement.insertAdjacentHTML('afterend','<div class="card"><div class="label">Memoria libre / mínima · tareas</div><div id="heapHealth"></div></div><div class="card"><div class="label">USB Host · reinicios del controlador</div><div id="usbHealth"></div><a href="/api/boots" target="_blank">Historial de arranques (JSON)</a></div>');
 text('heapHealth',s.heap_free+' / '+s.heap_min+' B · '+s.tasks+' tareas');
 text('usbHealth',s.host_cycles+' · intentos automáticos HID: '+s.host_auto_attempts+' · error '+s.host_error+' · pila libre mínima (cliente / daemon / web): '+s.client_stack+' / '+s.daemon_stack+' / '+s.web_stack+' B');
+if(!$('portHealth'))$('usbHealth').parentElement.insertAdjacentHTML('afterend','<div class="card"><div class="label">Enumeración USB</div><div id="portHealth"></div></div>');
+text('portHealth','Puerto '+(s.usb_port?'activo':'inactivo')+' · primera activación: '+(s.usb_port_ms?s.usb_port_ms+' ms':'—')+' · cliente: '+(s.usb_client?'registrado':'pendiente')+' · daemon: '+(s.usb_daemon?'listo':'pendiente')+' · dispositivos: '+s.usb_devices+' · NEW_DEV: '+s.usb_new+' · aperturas intentadas: '+s.usb_opens+' · error puerto/apertura: '+s.usb_port_error+'/'+s.usb_open_error+' · antes de OTA: '+(s.ota_context?s.pre_ota_usb+(s.pre_ota_valid?' (válido)':' (sin datos)'):'sin registro')+' · intentos post-OTA: '+s.post_ota_attempts);
 text('upsModel',s.manufacturer+' · '+s.model);
 text('upsAlarm',s.alarm);
 text('upsSources',!s.data_valid?'Esperando lecturas válidas.':s.estimated?

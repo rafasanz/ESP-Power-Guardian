@@ -183,7 +183,7 @@ static esp_err_t status_handler(httpd_req_t *request) {
         if (!ups::has(s,k) && !(k==HidPower::Lost && ups::communication_lost(s))) continue;
         extra += std::string(",\"")+HidPower::names[k-HidPower::Charging]+"\":"+std::to_string(ups::value(s,k));
     }
-    char stats[224];
+    char stats[640];
     usb_diagnostics(stats,sizeof(stats));
     extra+=usb_manual_stopped() ? ",\"usb_manual_stop\":true" : ",\"usb_manual_stop\":false";
     extra+=stats;
@@ -191,7 +191,7 @@ static esp_err_t status_handler(httpd_req_t *request) {
            ",\"heap_min\":"+std::to_string(esp_get_minimum_free_heap_size())+
            ",\"tasks\":"+std::to_string(uxTaskGetNumberOfTasks())+
            ",\"web_stack\":"+std::to_string(uxTaskGetStackHighWaterMark(nullptr));
-    char json[3328];
+    char json[3840];
     snprintf(json, sizeof(json),
              "{\"reset_reason\":\"%s\",\"reset_reason_code\":%d,"
              "\"manufacturer\":\"%s\",\"model\":\"%s\",\"alarm\":\"%s\",\"capabilities\":%u,\"estimated\":%u,"
@@ -498,6 +498,7 @@ static void ota_stage(const char *stage) {
 }
 
 static esp_err_t ota_handler(httpd_req_t *request) {
+    const auto before=guardian_state_get();
     const esp_partition_t *partition = esp_ota_get_next_update_partition(nullptr);
     if (!partition || !request->content_len || request->content_len>partition->size)
         return httpd_resp_send_err(request,HTTPD_400_BAD_REQUEST,"Tamaño OTA no válido");
@@ -530,6 +531,8 @@ static esp_err_t ota_handler(httpd_req_t *request) {
     ota_stage("Validando imagen");
     if (esp_ota_end(handle)!=ESP_OK) return fail("Imagen OTA no válida");
     ota_stage("Seleccionando partición");
+    if (!usb_save_ota_target(partition->address,before.usb_vid,before.usb_pid,before.data_valid))
+        return fail("No se pudo guardar el estado previo a OTA");
     if (esp_ota_set_boot_partition(partition)!=ESP_OK) return fail("Error al activar imagen");
     ota_stage("Imagen activada; reinicio solicitado");
     // The boot partition is committed even if the HTTP peer disappeared.

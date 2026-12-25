@@ -1,5 +1,7 @@
 #include "usb_monitor.h"
 #include "hid_recovery.h"
+#include "usb_boot_policy.h"
+#include "esp_ota_ops.h"
 
 #include <cstdarg>
 #include <atomic>
@@ -63,6 +65,32 @@ static HidTrace trace;
 static BootHid boot_hid{};
 static std::atomic<bool> extra_requested{}, manual{};
 static int64_t stage_base;
+static std::atomic<bool> daemon_ready{}, client_ready{}, port_enabled{};
+static std::atomic<unsigned> port_ms{}, new_devices{}, open_attempts{}, post_attempts{};
+static std::atomic<int> open_error{}, device_count{}, port_error{};
+struct OtaTarget { uint32_t partition; uint16_t vid,pid; uint32_t valid; };
+static OtaTarget expected_ups{};
+bool usb_save_ota_target(uint32_t partition,uint16_t vid,uint16_t pid,bool valid) {
+    nvs_handle_t h;
+    if (nvs_open("guardian",NVS_READWRITE,&h)!=ESP_OK) return false;
+    OtaTarget t{partition,vid,pid,unsigned(valid)};
+    bool ok=nvs_set_blob(h,"ota_usb",&t,sizeof(t))==ESP_OK && nvs_commit(h)==ESP_OK;
+    nvs_close(h);
+    return ok;
+}
+static void consume_target() {
+    nvs_handle_t h;
+    if (nvs_open("guardian",NVS_READWRITE,&h)!=ESP_OK) return;
+    OtaTarget t{};
+    size_t size=sizeof(t);
+    if (nvs_get_blob(h,"ota_usb",&t,&size)==ESP_OK) {
+        auto part=esp_ota_get_running_partition();
+        if (nvs_erase_key(h,"ota_usb")==ESP_OK && nvs_commit(h)==ESP_OK &&
+            size==sizeof(t) && part && t.partition==part->address && esp_reset_reason()==ESP_RST_SW)
+            expected_ups=t;
+    }
+    nvs_close(h);
+}
 void usb_boot_copy(BootHid &out) {
     std::lock_guard<std::mutex> lock(diagnostics_mux);
     out=boot_hid;
@@ -249,6 +277,7 @@ void usb_monitor_copy_reply(char *output, size_t output_size) {
 
 static void client_event(const usb_host_client_event_msg_t *message, void *argument) {
     auto *context = static_cast<UsbClient *>(argument);
+    if (message->event==USB_HOST_CLIENT_EVENT_NEW_DEV) ++new_devices;
     if (message->event == USB_HOST_CLIENT_EVENT_NEW_DEV && context->device == nullptr) {
         rtc_bus_event=BUS_MAGIC+Attached;
         context->address = message->new_dev.address;
@@ -286,9 +315,17 @@ void usb_diagnostics(char *out, size_t size) {
     portEXIT_CRITICAL(&heartbeat_mux);
     const unsigned now=monotonic_ms();
     snprintf(out,size,",\"host_cycles\":%u,\"host_error\":%d,\"client_stack\":%u,\"daemon_stack\":%u,"
-             "\"client_age_ms\":%u,\"daemon_age_ms\":%u,\"host_auto_attempts\":%u",
+             "\"client_age_ms\":%u,\"daemon_age_ms\":%u,\"host_auto_attempts\":%u,"
+             "\"usb_port\":%d,\"usb_client\":%d,\"usb_daemon\":%d,\"usb_devices\":%d,"
+             "\"usb_new\":%u,\"usb_opens\":%u,\"usb_open_error\":%d,\"usb_port_error\":%d,"
+             "\"usb_port_ms\":%u,\"post_ota_attempts\":%u,\"pre_ota_usb\":\"%04x:%04x\","
+             "\"pre_ota_valid\":%u,\"ota_context\":%d",
              host_cycles.load(),cycle_error.load(),client_stack.load(),daemon_stack.load(),
-             now-unsigned(tick),now-daemon_tick.load(),auto_attempts.load());
+             now-unsigned(tick),now-daemon_tick.load(),auto_attempts.load(),
+             int(port_enabled.load()),int(client_ready.load()),int(daemon_ready.load()),device_count.load(),
+             new_devices.load(),open_attempts.load(),open_error.load(),port_error.load(),
+             port_ms.load(),post_attempts.load(),unsigned(expected_ups.vid),unsigned(expected_ups.pid),
+             unsigned(expected_ups.valid),int(expected_ups.partition!=0));
 }
 
 static void daemon_task(void *) {
@@ -298,6 +335,7 @@ static void daemon_task(void *) {
         auto result=usb_host_lib_handle_events(pdMS_TO_TICKS(250), &flags);
         if (result!=ESP_OK && result!=ESP_ERR_TIMEOUT) vTaskDelay(pdMS_TO_TICKS(100));
         daemon_tick=unsigned(monotonic_ms());
+        if (result==ESP_OK || result==ESP_ERR_TIMEOUT) daemon_ready=true;
         daemon_stack=uxTaskGetStackHighWaterMark(nullptr);
         if (!cycle_requested) continue;
         if (!freeing) {
@@ -308,6 +346,9 @@ static void daemon_task(void *) {
         freeing=false;
         auto err=usb_host_uninstall();
         if (err==ESP_OK) {
+            port_enabled=false;
+            daemon_ready=false;
+            device_count=0;
             if (cycle_kind==HostCycle::Maintenance) {
                 Pause expected=Pause::Stopping;
                 ota_pause.compare_exchange_strong(expected,Pause::Stopped);
@@ -316,13 +357,13 @@ static void daemon_task(void *) {
             }
             vTaskDelay(pdMS_TO_TICKS(500));
             usb_host_config_t cfg{};
+            cfg.root_port_unpowered=true;
             cfg.intr_flags=ESP_INTR_FLAG_LEVEL1;
             while ((err=usb_host_install(&cfg))!=ESP_OK) {
                 cycle_error=err;
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
             ++host_cycles;
-            if (cycle_kind!=HostCycle::Empty) stage_base=monotonic_ms()-10000;
         }
         cycle_error=err;
         cycle_requested=false;
@@ -963,7 +1004,9 @@ static void poll_hid(UsbClient &c,int64_t now) {
 
 static void open_device(UsbClient &context, int64_t now_ms) {
     context.open_requested = false;
-    if (usb_host_device_open(context.client, context.address, &context.device) != ESP_OK) {
+    ++open_attempts;
+    open_error=usb_host_device_open(context.client, context.address, &context.device);
+    if (open_error!=ESP_OK) {
         set_status("no se pudo abrir el dispositivo USB");
         return;
     }
@@ -1036,6 +1079,22 @@ static void open_device(UsbClient &context, int64_t now_ms) {
     set_status("interfaz Cypress preparada; iniciando Q1");
 }
 
+// Run on the client core, never inside a callback. Leave the daemon servicing the bus.
+static bool enable_port() {
+    if (port_enabled) return true;
+    port_error=usb_host_lib_set_root_port_power(true);
+    if (port_error!=ESP_OK) {
+        set_status("USB: error al activar puerto: %s",esp_err_to_name(port_error.load()));
+        return false;
+    }
+    const auto now=monotonic_ms();
+    port_enabled=true;
+    if (!port_ms) port_ms=unsigned(now);
+    stage_base=now-10000;
+    set_status("Puerto USB activo; esperando dispositivo");
+    return true;
+}
+
 static void client_task(void *) {
     UsbClient context = {};
     usb_host_client_config_t config = {
@@ -1062,6 +1121,12 @@ static void client_task(void *) {
     int64_t next_close=0;
     int64_t last_yield=monotonic_ms();
     int64_t empty_since=last_yield;
+    client_ready=true;
+    int64_t enable_at=last_yield+2000;
+    UsbBootPolicy policy;
+    bool first_activation=true;
+    unsigned enable_failures=0;
+    bool post_ota=false;
     int64_t last_stack_check=0;
     bool cycled=false;
     HidRecovery recovery;
@@ -1084,6 +1149,8 @@ static void client_task(void *) {
         if (now_ms-last_stack_check>=1000) {
             client_stack=uxTaskGetStackHighWaterMark(nullptr);
             last_stack_check=now_ms;
+            usb_host_lib_info_t info{};
+            if (usb_host_lib_info(&info)==ESP_OK) device_count=info.num_devices;
         }
 
         // DEV_GONE takes precedence over all transfer callbacks, including Qx.
@@ -1126,6 +1193,9 @@ static void client_task(void *) {
                     if (pause && !ota_pause.compare_exchange_strong(expected,Pause::Stopping)) continue;
                     const bool latched=context.lost_latched;
                     if (usb_host_client_deregister(context.client)==ESP_OK) {
+                        client_ready=false;
+                        policy.deadline=0;
+                        post_ota=false;
                         recovery.lost_since=recovery.healthy_since=-1;
                         context={};
                         publish_disconnected(false);
@@ -1143,6 +1213,9 @@ static void client_task(void *) {
                         while (usb_host_client_register(&config,&context.client)!=ESP_OK)
                             vTaskDelay(pdMS_TO_TICKS(500));
                         empty_since=monotonic_ms();
+                        client_ready=true;
+                        enable_at=empty_since+2000;
+                        enable_failures=0;
                         cycled=!pause;
                         next_scan=0;
                         publish_disconnected(false);
@@ -1155,6 +1228,29 @@ static void client_task(void *) {
                 }
             }
             continue;
+        }
+        if (context.device || context.open_requested) {
+            policy.deadline=0;
+            post_ota=false;
+        }
+        if (!port_enabled && !context.device) {
+            if (!daemon_ready || now_ms<enable_at || maintenance_mode || enable_failures>=3) continue;
+            if (policy.step==1 && policy.deadline) {
+                if (policy.next(now_ms,true,false)!=UsbBootPolicy::PortOn) continue;
+            }
+            if (!enable_port()) {
+                ++enable_failures;
+                enable_at=now_ms+2000;
+                continue;
+            }
+            enable_failures=0;
+            if (first_activation) {
+                first_activation=false;
+                post_ota=expected_ups.valid && expected_ups.vid==0x051d && expected_ups.pid==2;
+                policy.start(now_ms,post_ota);
+            }
+            empty_since=now_ms;
+            next_scan=now_ms+250;
         }
         // NEW_DEV is edge-triggered. Reconcile already enumerated devices too,
         // including a reconnect that arrived while the old handle was closing.
@@ -1169,8 +1265,27 @@ static void client_task(void *) {
                 context.open_requested=true;
             } else if (!count && !cycled && !maintenance_mode && now_ms-empty_since>=15000 &&
                        !context.input_in_flight && !context.control_in_flight) {
+                if (post_ota) {
+                    auto action=policy.next(now_ms,true,false);
+                    if (action==UsbBootPolicy::PortOff) {
+                        ++post_attempts;
+                        port_error=usb_host_lib_set_root_port_power(false);
+                        if (port_error==ESP_OK) {
+                            port_enabled=false;
+                            enable_at=now_ms+5000;
+                            set_status("Post-OTA: puerto USB desactivado durante 5 s");
+                        } else {
+                            policy.step=2;
+                        }
+                        continue;
+                    }
+                    if (action!=UsbBootPolicy::Reinstall) continue;
+                    ++post_attempts;
+                    post_ota=false;
+                }
                 // Only the daemon may tear down the host. No handles or callbacks remain.
                 if (usb_host_client_deregister(context.client)!=ESP_OK) continue;
+                client_ready=false;
                 context.client=nullptr;
                 cycled=true;
                 auto state=guardian_state_get();
@@ -1183,6 +1298,8 @@ static void client_task(void *) {
                 while (!cycle_done) vTaskDelay(pdMS_TO_TICKS(50));
                 while (usb_host_client_register(&config,&context.client)!=ESP_OK)
                     vTaskDelay(pdMS_TO_TICKS(500));
+                client_ready=true;
+                enable_at=monotonic_ms()+2000;
                 publish_disconnected(false);
                 next_scan=0;
                 continue;
@@ -1192,6 +1309,10 @@ static void client_task(void *) {
             rtc_phase=PHASE_MAGIC+Open;
             next_scan=now_ms+2000;
             open_device(context, now_ms);
+            if (context.device) {
+                post_ota=false;
+                policy.deadline=0;
+            }
         }
         if (!context.device || context.close_requested) continue;
 
@@ -1292,6 +1413,7 @@ static void usb_start_task(void *) {
         boot_hid.host=monotonic_ms();
     }
     usb_host_config_t config{};
+    config.root_port_unpowered=true;
     config.intr_flags=ESP_INTR_FLAG_LEVEL1;
     while (true) {
         esp_err_t result = usb_host_install(&config);
@@ -1342,6 +1464,7 @@ static void record_boot(esp_reset_reason_t reason, unsigned phase, unsigned bus)
 }
 
 void usb_monitor_start() {
+    consume_target();
     static const char *const phases[]={"reposo","eventos","exploración","apertura","cierre","HID","Qx",
         "drenaje de eventos","liberación de interfaz","liberación de transferencias",
         "cierre del dispositivo","registro de desconexión"};

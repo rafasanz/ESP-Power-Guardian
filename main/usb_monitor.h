@@ -25,6 +25,7 @@ struct HidTrace {
 void usb_copy_trace(HidTrace &out);
 
 void usb_monitor_start();
+bool usb_save_ota_target(uint32_t partition, uint16_t vid, uint16_t pid, bool valid);
 void usb_diagnostics(char *out, size_t size);
 const char *usb_previous_wdt_phase();
 const char *usb_previous_bus_event();

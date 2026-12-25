@@ -1,8 +1,25 @@
 #include "ups_profile.h"
 #include "hid_recovery.h"
+#include "usb_boot_policy.h"
 #include <cassert>
 
 int main() {
+    UsbBootPolicy boot;
+    boot.start(0,false);
+    assert(boot.next(100000,true,false)==UsbBootPolicy::Wait);
+    boot.start(12000,true);
+    assert(boot.next(41999,true,false)==UsbBootPolicy::Wait);
+    assert(boot.next(42000,true,false)==UsbBootPolicy::PortOff);
+    assert(boot.next(46999,true,false)==UsbBootPolicy::Wait);
+    assert(boot.next(47000,true,false)==UsbBootPolicy::PortOn);
+    assert(boot.next(61999,true,false)==UsbBootPolicy::Wait);
+    assert(boot.next(62000,true,false)==UsbBootPolicy::Reinstall);
+    assert(boot.next(100000,true,false)==UsbBootPolicy::Wait);
+    boot.start(0,true);
+    assert(boot.next(30000,false,false)==UsbBootPolicy::Wait);
+    assert(boot.next(60000,true,false)==UsbBootPolicy::Wait);
+    boot.start(0,true);
+    assert(boot.next(30000,true,true)==UsbBootPolicy::Wait);
     HidRecovery policy;
     assert(!policy.observe(0,false,true));
     assert(!policy.observe(29999,false,true));
